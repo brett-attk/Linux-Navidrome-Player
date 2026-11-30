@@ -692,6 +692,55 @@ std::int64_t Player::position_ns() const {
   return pos;
 }
 
+std::int64_t Player::output_latency_ns() const {
+  // Stream position from playbin leads what leaves the speakers (sink ring
+  // buffer, Pulse/PipeWire, DAC). Karaoke apps compensate with a latency
+  // offset so highlights track the audible word, not the decode clock.
+  constexpr std::int64_t kBaseLatencyNs = 250'000'000LL;  // 250ms floor
+  constexpr std::int64_t kFallbackLatencyNs = 450'000'000LL;  // 450ms
+
+  if (!audio_sink_ || !GST_IS_BIN(audio_sink_)) {
+    return kFallbackLatencyNs;
+  }
+
+  std::int64_t sink_latency_ns = 0;
+  GstIterator* it = gst_bin_iterate_recurse(GST_BIN(audio_sink_));
+  if (it) {
+    GValue item = G_VALUE_INIT;
+    while (gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
+      auto* el = static_cast<GstElement*>(g_value_get_object(&item));
+      g_value_reset(&item);
+      if (!el) {
+        continue;
+      }
+      GObjectClass* klass = G_OBJECT_GET_CLASS(el);
+      if (!klass || !g_object_class_find_property(klass, "latency-time")) {
+        continue;
+      }
+      gint64 latency_us = 0;
+      gint64 buffer_us = 0;
+      g_object_get(el, "latency-time", &latency_us, nullptr);
+      if (g_object_class_find_property(klass, "buffer-time")) {
+        g_object_get(el, "buffer-time", &buffer_us, nullptr);
+      }
+      // latency-time is the target path delay; buffer-time is headroom.
+      // Use latency + a quarter of the buffer (common practical estimate).
+      const std::int64_t est_us =
+          static_cast<std::int64_t>(latency_us) +
+          std::max<std::int64_t>(0, static_cast<std::int64_t>(buffer_us) / 4);
+      sink_latency_ns =
+          std::max(sink_latency_ns, est_us * 1000);
+    }
+    g_value_unset(&item);
+    gst_iterator_free(it);
+  }
+
+  if (sink_latency_ns <= 0) {
+    return kFallbackLatencyNs;
+  }
+  return std::max(kBaseLatencyNs, sink_latency_ns + std::int64_t{50'000'000});
+}
+
 std::int64_t Player::duration_ns() const {
   if (!pipeline_) {
     return 0;

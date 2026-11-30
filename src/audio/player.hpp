@@ -77,6 +77,9 @@ class Player {
   const EqSettings& eq() const { return eq_; }
   std::int64_t position_ns() const;
   std::int64_t duration_ns() const;
+  // Estimated delay between reported stream position and audible output
+  // (sink buffer / device path). Used to sync lyrics with what you hear.
+  std::int64_t output_latency_ns() const;
 
   State state() const { return state_; }
 

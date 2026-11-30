@@ -147,6 +147,7 @@ Saved settings live on your machine only:
 | Server login | `~/.config/radio-player/config.json` |
 | Last queue / playback position | `~/.config/radio-player/session.json` |
 | Downloaded album art | `~/.cache/radio-player/covers/` |
+| Cached song lyrics | `~/.cache/radio-player/lyrics/` |
 | App log (actions + diagnostics) | `~/.local/state/radio-player/radio-player.log` |
 
 ### Logging
@@ -278,6 +279,7 @@ gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || tr
 - Listening reports to the server (see [scrobbling](#how-listening-is-recorded-on-the-server-scrobbling) above) so play history stays accurate
 - Album art cached on disk for about two weeks so covers load quickly next time
 - Remembers your last queue and place in the song on quit; press play to resume
+- **Lyrics**: while a song plays, lyrics are fetched in the background from [LRCLIB](https://lrclib.net/) (cached locally). The **Aa** button next to EQ pulses when lyrics are ready; open the side panel for karaoke-style highlighting. Honors LRCLIB fields (including `lyricsfile` / word-sync when present), LRC metadata and `[offset:]`, enhanced word tags, and estimated audio-output latency. Use the **Available sources** dropdown to switch LRCLIB matches, and the timing slider (**Slow down** ↔ **Speed up**) to shift highlight timing (saved per song/source and restored next time). Use **Delete lyrics** if the match is wrong — it clears the cache and fetches again (preferring another LRCLIB match). Karaoke state is fully reset on each track change.
 - **Equalizer** (10 bands) with genre presets; turn it off for normal/flat sound
 - Optional **local network discovery** to find a Navidrome server without typing its address
 - **Minimal player** mode: hide the browse panes and shrink to a compact, draggable player window (toggle in the player bar; preference is remembered)
@@ -294,6 +296,7 @@ src/                 Application source code
   ui/                GTK windows (including Home beat stage)
   queue/             Play queue / shuffle / repeat
   subsonic/          Navidrome / Subsonic API client
+  lyrics/            Lyrics store, LRC parse, LRCLIB fetch, background service
   util/              Shared helpers (logging, scrobble rules, safe callbacks)
 tests/               Unit tests (queue, config/session, scrobble, beat math, …)
 data/icons/          Application icon

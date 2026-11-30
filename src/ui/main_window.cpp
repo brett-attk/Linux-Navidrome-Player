@@ -114,9 +114,21 @@ MainWindow::MainWindow(AdwApplication* app) : app_(app) {
       return;
     }
     update_progress_labels(pos, dur);
+    if (lyrics_window_) {
+      lyrics_window_->set_position_ns(pos, player_.output_latency_ns());
+    }
     // Submit once the listen threshold is crossed, even before track end.
     maybe_submit_scrobble(false);
   });
+
+  lyrics_service_.set_ready_callback(
+      [this](const lyrics::LyricsDocument& doc,
+             const std::vector<lyrics::LyricsSourceOption>& sources) {
+        if (!ui_alive_) {
+          return;
+        }
+        on_lyrics_ready(doc, sources);
+      });
 
   player_.set_eos_callback([this] {
     if (!ui_alive_) {
@@ -201,8 +213,12 @@ void MainWindow::on_ui_destroyed() {
     g_source_remove(session_save_id_);
     session_save_id_ = 0;
   }
+  stop_lyrics_button_pulse();
   stop_beat_stage_timer();
   stop_library_poller();
+  close_lyrics_window();
+  lyrics_service_.cancel();
+  lyrics_service_.set_ready_callback({});
   if (beat_stage_) {
     beat_stage_->detach();
     beat_stage_.reset();
@@ -231,11 +247,14 @@ void MainWindow::on_ui_destroyed() {
   home_sections_ = nullptr;
   minimal_button_ = nullptr;
   eq_button_ = nullptr;
+  lyrics_button_ = nullptr;
   rating_box_ = nullptr;
   clear_rating_button_ = nullptr;
   volume_box_ = nullptr;
   volume_scale_ = nullptr;
   toolbar_view_ = nullptr;
+  shell_ = nullptr;
+  lyrics_slot_ = nullptr;
   browse_paned_ = nullptr;
   player_bar_ = nullptr;
   rating_buttons_.clear();
@@ -254,8 +273,23 @@ void MainWindow::build_ui() {
                            }),
                            this);
 
+  // Shell: main app on the left, optional lyrics drawer on the right with a
+  // 10px gap. Opening the drawer grows the window so the main UI keeps its
+  // width (Wayland-safe; separate toplevels can't be positioned).
+  shell_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  adw_application_window_set_content(window_, shell_);
+
   toolbar_view_ = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
-  adw_application_window_set_content(window_, GTK_WIDGET(toolbar_view_));
+  gtk_widget_set_hexpand(GTK_WIDGET(toolbar_view_), TRUE);
+  gtk_widget_set_vexpand(GTK_WIDGET(toolbar_view_), TRUE);
+  gtk_box_append(GTK_BOX(shell_), GTK_WIDGET(toolbar_view_));
+
+  lyrics_slot_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_margin_start(lyrics_slot_, 10);  // gap from main app
+  gtk_widget_set_hexpand(lyrics_slot_, FALSE);
+  gtk_widget_set_vexpand(lyrics_slot_, TRUE);
+  gtk_widget_set_visible(lyrics_slot_, FALSE);
+  gtk_box_append(GTK_BOX(shell_), lyrics_slot_);
 
   auto* header = adw_header_bar_new();
   adw_toolbar_view_add_top_bar(toolbar_view_, header);
@@ -573,16 +607,25 @@ void MainWindow::build_ui() {
   gtk_range_set_value(GTK_RANGE(volume_scale_), config_.volume);
   gtk_box_append(GTK_BOX(volume_box_), GTK_WIDGET(volume_scale_));
 
+  auto* end_controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_start(end_controls, 8);
+  gtk_center_box_set_end_widget(GTK_CENTER_BOX(controls_row), end_controls);
+
   eq_button_ = GTK_BUTTON(gtk_button_new_with_label("EQ"));
   gtk_widget_set_tooltip_text(GTK_WIDGET(eq_button_), "Open equalizer");
   gtk_widget_add_css_class(GTK_WIDGET(eq_button_), "circular");
   gtk_widget_set_size_request(GTK_WIDGET(eq_button_), 44, 44);
-  gtk_widget_set_margin_start(GTK_WIDGET(eq_button_), 8);
-  gtk_center_box_set_end_widget(GTK_CENTER_BOX(controls_row),
-                                GTK_WIDGET(eq_button_));
+  gtk_box_append(GTK_BOX(end_controls), GTK_WIDGET(eq_button_));
   if (config_.eq.enabled) {
     gtk_widget_add_css_class(GTK_WIDGET(eq_button_), "suggested-action");
   }
+
+  lyrics_button_ = GTK_BUTTON(gtk_button_new_with_label("Aa"));
+  gtk_widget_set_tooltip_text(GTK_WIDGET(lyrics_button_), "Show lyrics");
+  gtk_widget_add_css_class(GTK_WIDGET(lyrics_button_), "circular");
+  gtk_widget_set_size_request(GTK_WIDGET(lyrics_button_), 44, 44);
+  gtk_widget_set_sensitive(GTK_WIDGET(lyrics_button_), FALSE);
+  gtk_box_append(GTK_BOX(end_controls), GTK_WIDGET(lyrics_button_));
 
   auto* css = gtk_css_provider_new();
   gtk_css_provider_load_from_string(
@@ -593,6 +636,14 @@ void MainWindow::build_ui() {
       "  min-height: 44px;"
       "  padding: 0;"
       "  font-weight: 700;"
+      "}"
+      "@keyframes lyrics-pulse {"
+      "  0% { opacity: 1; }"
+      "  50% { opacity: 0.55; }"
+      "  100% { opacity: 1; }"
+      "}"
+      ".lyrics-ready {"
+      "  animation: lyrics-pulse 1.6s ease-in-out infinite;"
       "}"
       ".beat-stage {"
       "  background-color: #080a14;"
@@ -607,6 +658,11 @@ void MainWindow::build_ui() {
   g_signal_connect_swapped(eq_button_, "clicked",
                            G_CALLBACK(+[](gpointer self) {
                              static_cast<MainWindow*>(self)->on_open_eq();
+                           }),
+                           this);
+  g_signal_connect_swapped(lyrics_button_, "clicked",
+                           G_CALLBACK(+[](gpointer self) {
+                             static_cast<MainWindow*>(self)->on_toggle_lyrics();
                            }),
                            this);
   g_signal_connect_swapped(minimal_button_, "toggled",
@@ -1596,7 +1652,14 @@ void MainWindow::play_current() {
           " index=" + std::to_string(queue_.current_index()) + "/" +
           std::to_string(queue_.size()) +
           " start_ns=" + std::to_string(start_ns));
+  current_lyrics_ = {};
+  lyrics_sources_.clear();
+  set_lyrics_button_available(false);
+  if (lyrics_window_ && lyrics_window_->is_open()) {
+    lyrics_window_->show_loading(song->artist, song->title);
+  }
   player_.play_uri(uri, start_ns);
+  lyrics_service_.request(*song);
   // Now-playing notification (does not increment play count).
   client_.scrobble(song->id, false);
   set_status("Playing " + song->title);
@@ -1783,6 +1846,11 @@ void MainWindow::on_next() {
     play_current();
   } else {
     util::log_info("queue", "end of queue");
+    close_lyrics_window();
+    lyrics_service_.cancel();
+    set_lyrics_button_available(false);
+    current_lyrics_ = {};
+    lyrics_sources_.clear();
     player_.stop();
     current_song_id_.clear();
     resume_position_ns_ = -1;
@@ -1840,6 +1908,287 @@ void MainWindow::on_open_eq() {
       GTK_WINDOW(window_), config_.eq,
       [this](const audio::EqSettings& settings) { apply_eq_settings(settings); });
   dialog->present();
+}
+
+void MainWindow::stop_lyrics_button_pulse() {
+  if (lyrics_pulse_id_) {
+    g_source_remove(lyrics_pulse_id_);
+    lyrics_pulse_id_ = 0;
+  }
+  if (GTK_IS_BUTTON(lyrics_button_)) {
+    gtk_widget_remove_css_class(GTK_WIDGET(lyrics_button_), "lyrics-ready");
+  }
+}
+
+void MainWindow::start_lyrics_button_pulse() {
+  if (!GTK_IS_BUTTON(lyrics_button_)) {
+    return;
+  }
+  stop_lyrics_button_pulse();
+  gtk_widget_add_css_class(GTK_WIDGET(lyrics_button_), "lyrics-ready");
+  // A few pulses (~3s), then leave the suggested-action style only.
+  constexpr unsigned kPulseSeconds = 3;
+  lyrics_pulse_id_ = g_timeout_add_seconds(
+      kPulseSeconds,
+      +[](gpointer self) -> gboolean {
+        auto* w = static_cast<MainWindow*>(self);
+        w->lyrics_pulse_id_ = 0;
+        if (w->ui_alive_ && GTK_IS_BUTTON(w->lyrics_button_)) {
+          gtk_widget_remove_css_class(GTK_WIDGET(w->lyrics_button_),
+                                     "lyrics-ready");
+        }
+        return G_SOURCE_REMOVE;
+      },
+      this);
+}
+
+void MainWindow::set_lyrics_button_available(bool available) {
+  const bool newly_available = available && !lyrics_available_;
+  lyrics_available_ = available;
+  if (!GTK_IS_BUTTON(lyrics_button_)) {
+    return;
+  }
+  // Keep clickable while the panel is open so the user can dismiss it even
+  // when the new track has no lyrics yet.
+  const bool panel_open = lyrics_window_ && lyrics_window_->is_open();
+  gtk_widget_set_sensitive(GTK_WIDGET(lyrics_button_),
+                           (available || panel_open) ? TRUE : FALSE);
+  if (available && !panel_open) {
+    gtk_widget_add_css_class(GTK_WIDGET(lyrics_button_), "suggested-action");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(lyrics_button_), "Show lyrics");
+    if (newly_available) {
+      start_lyrics_button_pulse();
+    }
+  } else if (available && panel_open) {
+    stop_lyrics_button_pulse();
+    gtk_widget_add_css_class(GTK_WIDGET(lyrics_button_), "suggested-action");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(lyrics_button_), "Hide lyrics");
+  } else {
+    stop_lyrics_button_pulse();
+    gtk_widget_remove_css_class(GTK_WIDGET(lyrics_button_), "suggested-action");
+    gtk_widget_set_tooltip_text(
+        GTK_WIDGET(lyrics_button_),
+        panel_open ? "Hide lyrics" : "Lyrics not available");
+  }
+}
+
+void MainWindow::adjust_window_for_lyrics_drawer(bool opening) {
+  if (!window_ || !ui_alive_) {
+    return;
+  }
+  constexpr int kGapPx = 10;
+  const int drawer_extra = LyricsWindow::kPreferredWidth + kGapPx;
+
+  if (opening) {
+    if (lyrics_drawer_expanded_window_) {
+      return;
+    }
+    // Lock the main column to its current width so the drawer can't steal
+    // space if the window resize lands a frame later.
+    if (toolbar_view_) {
+      const int main_w = gtk_widget_get_width(GTK_WIDGET(toolbar_view_));
+      if (main_w > 1) {
+        gtk_widget_set_size_request(GTK_WIDGET(toolbar_view_), main_w, -1);
+      }
+    }
+    const int width = gtk_widget_get_width(GTK_WIDGET(window_));
+    const int height = gtk_widget_get_height(GTK_WIDGET(window_));
+    if (width > 1 && height > 1) {
+      gtk_window_set_default_size(GTK_WINDOW(window_), width + drawer_extra,
+                                  height);
+      lyrics_drawer_expanded_window_ = true;
+      util::log_debug("lyrics", "grow window for drawer +" +
+                                    std::to_string(drawer_extra) + "px");
+    }
+    return;
+  }
+
+  if (!lyrics_drawer_expanded_window_) {
+    return;
+  }
+  if (toolbar_view_) {
+    gtk_widget_set_size_request(GTK_WIDGET(toolbar_view_), -1, -1);
+  }
+  const int width = gtk_widget_get_width(GTK_WIDGET(window_));
+  const int height = gtk_widget_get_height(GTK_WIDGET(window_));
+  if (width > 1 && height > 1) {
+    gtk_window_set_default_size(GTK_WINDOW(window_),
+                                std::max(400, width - drawer_extra), height);
+  }
+  lyrics_drawer_expanded_window_ = false;
+  util::log_debug("lyrics", "shrink window after drawer -" +
+                                std::to_string(drawer_extra) + "px");
+}
+
+void MainWindow::close_lyrics_window() {
+  if (!lyrics_window_) {
+    return;
+  }
+  util::log_debug("lyrics", "close panel");
+  if (GTK_IS_WIDGET(lyrics_slot_)) {
+    while (auto* child = gtk_widget_get_first_child(lyrics_slot_)) {
+      gtk_box_remove(GTK_BOX(lyrics_slot_), child);
+    }
+    gtk_widget_set_visible(lyrics_slot_, FALSE);
+  }
+  adjust_window_for_lyrics_drawer(false);
+  // Drop without invoking the user-close callback (avoids re-entrancy).
+  lyrics_window_.reset();
+  set_lyrics_button_available(lyrics_available_);
+}
+
+void MainWindow::on_lyrics_ready(
+    const lyrics::LyricsDocument& doc,
+    const std::vector<lyrics::LyricsSourceOption>& sources) {
+  if (doc.song_id != current_song_id_) {
+    return;
+  }
+
+  if (!sources.empty()) {
+    lyrics_sources_ = sources;
+  }
+
+  const bool panel_open = lyrics_window_ && lyrics_window_->is_open();
+  const bool no_alternate = doc.source == "no_alternate";
+  const bool fetch_error = doc.source == "error";
+
+  if (doc.has_displayable()) {
+    current_lyrics_ = doc;
+    if (no_alternate || fetch_error) {
+      // Transient markers from a failed source switch; keep as lrclib.
+      current_lyrics_.source = "lrclib";
+    }
+    set_lyrics_button_available(true);
+    util::log_debug("lyrics", "ui ready id=" + doc.song_id + " sources=" +
+                                  std::to_string(lyrics_sources_.size()) +
+                                  " external_id=" +
+                                  std::to_string(current_lyrics_.external_id) +
+                                  (no_alternate ? " keep_previous" : ""));
+    if (panel_open) {
+      lyrics_window_->set_document(current_lyrics_);
+      lyrics_window_->set_sources(lyrics_sources_, current_lyrics_.external_id);
+      lyrics_window_->set_position_ns(player_.position_ns(),
+                                     player_.output_latency_ns());
+    }
+    if (no_alternate) {
+      set_status("Couldn’t load that lyrics source", 4);
+    } else if (fetch_error && panel_open) {
+      set_status("Unable to fetch lyrics source", 4);
+    }
+    return;
+  }
+
+  // Sources-only refresh with non-displayable doc shouldn't wipe good lyrics.
+  if (current_lyrics_.has_displayable() &&
+      current_lyrics_.song_id == current_song_id_ && !sources.empty()) {
+    if (panel_open) {
+      lyrics_window_->set_sources(lyrics_sources_, current_lyrics_.external_id);
+    }
+    return;
+  }
+
+  current_lyrics_ = {};
+  set_lyrics_button_available(false);
+  if (!panel_open) {
+    return;
+  }
+
+  std::string message = "No lyrics found for this track.";
+  if (doc.status == lyrics::LyricsStatus::Instrumental || doc.instrumental) {
+    message = "This track is instrumental.";
+  } else if (doc.status == lyrics::LyricsStatus::Rejected) {
+    message = "Lyrics were removed for this track.";
+  } else if (fetch_error) {
+    message = "Unable to fetch lyrics right now.";
+  }
+  lyrics_window_->show_unavailable(doc.artist, doc.title, message);
+}
+
+void MainWindow::on_toggle_lyrics() {
+  if (!ui_alive_ || !window_ || !lyrics_slot_) {
+    return;
+  }
+  if (lyrics_window_) {
+    close_lyrics_window();
+    return;
+  }
+  if (!lyrics_available_ || !current_lyrics_.has_displayable() ||
+      current_lyrics_.song_id != current_song_id_) {
+    return;
+  }
+  stop_lyrics_button_pulse();
+  lyrics_window_ = std::make_unique<LyricsWindow>(
+      current_lyrics_,
+      [this] {
+        if (current_lyrics_.song_id.empty()) {
+          return;
+        }
+        lyrics::LyricsStore::clear_lyrics(current_lyrics_);
+        current_lyrics_ = {};
+        lyrics_sources_.clear();
+        set_lyrics_button_available(false);
+        set_status("Lyrics deleted — will fetch again", 4);
+        // Defer teardown — we're inside the panel's button handler.
+        g_idle_add(
+            +[](gpointer self) -> gboolean {
+              auto* w = static_cast<MainWindow*>(self);
+              w->close_lyrics_window();
+              // Re-fetch while this track is still current.
+              if (w->ui_alive_) {
+                if (const auto* s = w->queue_.current()) {
+                  if (s->id == w->current_song_id_) {
+                    w->lyrics_service_.request(*s);
+                  }
+                }
+              }
+              return G_SOURCE_REMOVE;
+            },
+            this);
+      },
+      [this](std::int64_t external_id) {
+        const auto* song = queue_.current();
+        if (!song || !lyrics_window_ || external_id <= 0) {
+          return;
+        }
+        set_status("Loading lyrics source…", 4);
+        lyrics_service_.select_source(*song, external_id);
+      },
+      [this] {
+        // Closed via panel X button — defer so we aren't destroying from
+        // inside LyricsWindow::close().
+        g_idle_add(
+            +[](gpointer self) -> gboolean {
+              static_cast<MainWindow*>(self)->close_lyrics_window();
+              return G_SOURCE_REMOVE;
+            },
+            this);
+      },
+      [this](std::int32_t timing_offset_ms) {
+        if (!lyrics_window_ ||
+            lyrics_window_->song_id() != current_song_id_ ||
+            current_lyrics_.song_id != current_song_id_) {
+          return;
+        }
+        current_lyrics_.timing_offset_ms = timing_offset_ms;
+        if (lyrics_window_->document().external_id > 0) {
+          current_lyrics_.external_id = lyrics_window_->document().external_id;
+        }
+        current_lyrics_.remember_timing_offset();
+        if (current_lyrics_.has_displayable()) {
+          if (!lyrics::LyricsStore::save(current_lyrics_)) {
+            util::log_warn("lyrics", "timing offset save failed id=" +
+                                         current_lyrics_.song_id);
+          }
+        }
+      });
+  adjust_window_for_lyrics_drawer(true);
+  gtk_box_append(GTK_BOX(lyrics_slot_), lyrics_window_->widget());
+  gtk_widget_set_visible(lyrics_slot_, TRUE);
+  lyrics_window_->present();
+  lyrics_window_->set_sources(lyrics_sources_, current_lyrics_.external_id);
+  lyrics_window_->set_position_ns(player_.position_ns(),
+                                  player_.output_latency_ns());
+  set_lyrics_button_available(true);
 }
 
 void MainWindow::on_toggle_minimal_player() {

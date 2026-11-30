@@ -2,12 +2,15 @@
 
 #include "audio/player.hpp"
 #include "config.hpp"
+#include "lyrics/service.hpp"
+#include "lyrics/store.hpp"
 #include "queue/play_queue.hpp"
 #include "session.hpp"
 #include "subsonic/client.hpp"
 #include "subsonic/library_poller.hpp"
 #include "subsonic/models.hpp"
 #include "ui/beat_stage.hpp"
+#include "ui/lyrics_window.hpp"
 
 #include <memory>
 
@@ -70,6 +73,16 @@ class MainWindow {
   void on_toggle_favorite();
   void on_set_rating(int rating);
   void on_open_eq();
+  void on_toggle_lyrics();
+  void on_lyrics_ready(const lyrics::LyricsDocument& doc,
+                       const std::vector<lyrics::LyricsSourceOption>& sources);
+  void set_lyrics_button_available(bool available);
+  void start_lyrics_button_pulse();
+  void stop_lyrics_button_pulse();
+  void close_lyrics_window();
+  // Grow/shrink the window so the lyrics drawer is additive (main UI
+  // keeps its width). Off-screen overflow is fine — user can move/resize.
+  void adjust_window_for_lyrics_drawer(bool opening);
   void on_toggle_minimal_player();
   void set_minimal_player(bool minimal);
   void ensure_beat_stage_timer();
@@ -105,6 +118,8 @@ class MainWindow {
   AdwApplication* app_ = nullptr;
   AdwApplicationWindow* window_ = nullptr;
   AdwToolbarView* toolbar_view_ = nullptr;
+  GtkWidget* shell_ = nullptr;        // horizontal: main app | lyrics panel
+  GtkWidget* lyrics_slot_ = nullptr;  // right column, 10px gap via margin
   GtkWidget* browse_paned_ = nullptr;
   GtkWidget* player_bar_ = nullptr;
 
@@ -134,6 +149,7 @@ class MainWindow {
   GtkButton* clear_rating_button_ = nullptr;
   GtkWidget* volume_box_ = nullptr;
   GtkButton* eq_button_ = nullptr;
+  GtkButton* lyrics_button_ = nullptr;
   GtkToggleButton* minimal_button_ = nullptr;
   std::vector<GtkToggleButton*> rating_buttons_;
 
@@ -141,6 +157,12 @@ class MainWindow {
   subsonic::LibraryPoller library_poller_;
   audio::Player player_;
   queue::PlayQueue queue_;
+  lyrics::LyricsService lyrics_service_;
+  std::unique_ptr<LyricsWindow> lyrics_window_;
+  lyrics::LyricsDocument current_lyrics_;
+  std::vector<lyrics::LyricsSourceOption> lyrics_sources_;
+  bool lyrics_available_ = false;
+  bool lyrics_drawer_expanded_window_ = false;
   AppConfig config_;
 
   std::vector<subsonic::Artist> artists_;
@@ -177,6 +199,7 @@ class MainWindow {
   unsigned artists_load_generation_ = 0;
   unsigned status_clear_id_ = 0;   // g_timeout source id (0 = none)
   unsigned session_save_id_ = 0;
+  unsigned lyrics_pulse_id_ = 0;   // clears pulse class after a few seconds
   bool ui_alive_ = false;
   std::int64_t resume_position_ns_ = -1;  // restored position; consumed on play
 };

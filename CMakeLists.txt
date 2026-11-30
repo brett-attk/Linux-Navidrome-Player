@@ -30,6 +30,11 @@ add_library(radio-core STATIC
   src/audio/player.cpp
   src/queue/play_queue.cpp
   src/discovery/lan_discovery.cpp
+  src/lyrics/lrc.cpp
+  src/lyrics/lyricsfile.cpp
+  src/lyrics/store.cpp
+  src/lyrics/fetcher.cpp
+  src/lyrics/service.cpp
   src/util/log.cpp
 )
 
@@ -56,6 +61,7 @@ add_executable(radio-player
   src/ui/connect_dialog.cpp
   src/ui/cover_loader.cpp
   src/ui/eq_dialog.cpp
+  src/ui/lyrics_window.cpp
   src/ui/beat_stage.cpp
   src/ui/main_window.cpp
 )
@@ -87,6 +93,9 @@ add_executable(radio-tests
   tests/test_scrobble.cpp
   tests/test_library_poller.cpp
   tests/test_player_buffering.cpp
+  tests/test_lyrics_lrc.cpp
+  tests/test_lyricsfile.cpp
+  tests/test_lyrics_store.cpp
 )
 
 target_include_directories(radio-tests PRIVATE
