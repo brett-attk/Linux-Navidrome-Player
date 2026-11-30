@@ -64,6 +64,48 @@ std::string soup_error_message(GError* error) {
   return "Network request failed";
 }
 
+// Redacted request summary for logs (never includes auth query params).
+std::string describe_api_request(const std::string& url) {
+  const auto rest = url.find("/rest/");
+  if (rest == std::string::npos) {
+    return "endpoint=unknown";
+  }
+  const auto start = rest + 6;
+  const auto q = url.find('?', start);
+  std::string out = "endpoint=";
+  out.append(url, start, q == std::string::npos ? std::string::npos : q - start);
+  if (q == std::string::npos) {
+    return out;
+  }
+  const auto append_param = [&](std::string_view key) {
+    const std::string needle = "&" + std::string(key) + "=";
+    auto pos = url.find(needle, q);
+    if (pos == std::string::npos) {
+      const std::string alt = std::string(key) + "=";
+      if (url.compare(q + 1, alt.size(), alt) == 0) {
+        pos = q + 1;
+      } else {
+        return;
+      }
+    } else {
+      pos += 1;  // skip '&'
+    }
+    const auto val_start = url.find('=', pos) + 1;
+    const auto val_end = url.find('&', val_start);
+    out += ' ';
+    out += key;
+    out += '=';
+    out.append(url, val_start,
+               val_end == std::string::npos ? std::string::npos
+                                            : val_end - val_start);
+  };
+  append_param("id");
+  append_param("submission");
+  append_param("type");
+  append_param("size");
+  return out;
+}
+
 }  // namespace
 
 Client::Client() {
@@ -99,6 +141,8 @@ void Client::set_credentials(std::string base_url, std::string username,
   base_url_ = trim_trailing_slash(std::move(base_url));
   username_ = std::move(username);
   password_ = std::move(password);
+  util::log_debug("http", "credentials set host=" + base_url_ +
+                              " user=" + username_);
 }
 
 bool Client::ensure_ready(DoneCb* done_cb) {
@@ -165,8 +209,12 @@ void Client::request_text(const std::string& url, JsonHandler handler) {
   struct Payload {
     JsonHandler handler;
     std::shared_ptr<std::atomic<bool>> alive;
+    std::string desc;
+    SoupMessage* msg = nullptr;
   };
-  auto* payload = new Payload{std::move(handler), alive_};
+  auto* payload =
+      new Payload{std::move(handler), alive_, describe_api_request(url), msg};
+  g_object_ref(msg);
 
   // +[] creates a plain C function pointer from a non-capturing lambda.
   // Capturing lambdas cannot convert to function pointers, so state goes in
@@ -176,6 +224,9 @@ void Client::request_text(const std::string& url, JsonHandler handler) {
       +[](GObject* source, GAsyncResult* result, gpointer user_data) {
         // unique_ptr deletes Payload when this scope exits (success or return).
         std::unique_ptr<Payload> payload(static_cast<Payload*>(user_data));
+        if (payload->msg) {
+          g_object_unref(payload->msg);
+        }
         if (!payload->alive || !payload->alive->load()) {
           return;
         }
@@ -185,6 +236,8 @@ void Client::request_text(const std::string& url, JsonHandler handler) {
                                                           result, &error);
         std::string body;
         std::optional<ClientError> err;
+        const guint status =
+            payload->msg ? soup_message_get_status(payload->msg) : 0;
         if (error != nullptr) {
           err = ClientError{soup_error_message(error), error->code};
           g_error_free(error);
@@ -201,7 +254,15 @@ void Client::request_text(const std::string& url, JsonHandler handler) {
           err = ClientError{"Empty response from server"};
         }
         if (err) {
-          util::log_error("HTTP: " + err->message);
+          util::log_error("http",
+                          payload->desc + " failed code=" +
+                              std::to_string(err->code) +
+                              " status=" + std::to_string(status) +
+                              " msg=\"" + err->message + "\"");
+        } else {
+          util::log_debug("http", payload->desc + " ok status=" +
+                                      std::to_string(status) +
+                                      " bytes=" + std::to_string(body.size()));
         }
         util::invoke_nothrow(payload->handler, body, err);
       },
@@ -230,13 +291,20 @@ void Client::request_bytes(const std::string& url, BytesCb handler) {
   struct Payload {
     BytesCb handler;
     std::shared_ptr<std::atomic<bool>> alive;
+    std::string desc;
+    SoupMessage* msg = nullptr;
   };
-  auto* payload = new Payload{std::move(handler), alive_};
+  auto* payload =
+      new Payload{std::move(handler), alive_, describe_api_request(url), msg};
+  g_object_ref(msg);
 
   soup_session_send_and_read_async(
       static_cast<SoupSession*>(session_), msg, G_PRIORITY_DEFAULT, nullptr,
       +[](GObject* source, GAsyncResult* result, gpointer user_data) {
         std::unique_ptr<Payload> payload(static_cast<Payload*>(user_data));
+        if (payload->msg) {
+          g_object_unref(payload->msg);
+        }
         if (!payload->alive || !payload->alive->load()) {
           return;
         }
@@ -246,6 +314,8 @@ void Client::request_bytes(const std::string& url, BytesCb handler) {
                                                           result, &error);
         std::vector<unsigned char> out;
         std::optional<ClientError> err;
+        const guint status =
+            payload->msg ? soup_message_get_status(payload->msg) : 0;
         if (error != nullptr) {
           err = ClientError{soup_error_message(error), error->code};
           g_error_free(error);
@@ -262,7 +332,15 @@ void Client::request_bytes(const std::string& url, BytesCb handler) {
           err = ClientError{"Empty cover response"};
         }
         if (err) {
-          util::log_warn("Cover HTTP: " + err->message);
+          util::log_warn("http",
+                         payload->desc + " failed code=" +
+                             std::to_string(err->code) +
+                             " status=" + std::to_string(status) +
+                             " msg=\"" + err->message + "\"");
+        } else {
+          util::log_debug("http", payload->desc + " ok status=" +
+                                      std::to_string(status) +
+                                      " bytes=" + std::to_string(out.size()));
         }
         // std::move(out) avoids copying the image buffer into the callback.
         util::invoke_nothrow(payload->handler, std::move(out), err);
@@ -565,6 +643,9 @@ void Client::scrobble(const std::string& song_id, bool submission) {
   if (!configured() || song_id.empty()) {
     return;
   }
+  util::log_info("http",
+                 std::string{"scrobble id="} + song_id + " submission=" +
+                     (submission ? "true" : "false"));
   request_text(api_url("scrobble",
                        {{"id", song_id},
                         {"submission", submission ? "true" : "false"}}),

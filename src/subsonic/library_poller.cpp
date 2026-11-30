@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <memory>
 #include <random>
@@ -382,11 +383,29 @@ void LibraryPoller::thread_main() {
       continue;
     }
 
+    const auto started = std::chrono::steady_clock::now();
+    util::log_info("library", "sync start");
     LibrarySnapshot snapshot = fetch_snapshot(creds);
     syncing_.store(false);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - started)
+                        .count();
     if (!snapshot.ok) {
-      util::log_warn("Library sync failed: " +
-                     (snapshot.error.empty() ? "unknown error" : snapshot.error));
+      util::log_warn("library",
+                     "sync failed duration_ms=" + std::to_string(ms) +
+                         " msg=\"" +
+                         (snapshot.error.empty() ? "unknown error"
+                                                 : snapshot.error) +
+                         "\"");
+    } else {
+      util::log_info(
+          "library",
+          "sync ok duration_ms=" + std::to_string(ms) +
+              " artists=" + std::to_string(snapshot.artists.size()) +
+              " recent=" + std::to_string(snapshot.home_recent.size()) +
+              " starred_songs=" +
+              std::to_string(snapshot.home_starred.songs.size()) +
+              " random=" + std::to_string(snapshot.home_random_songs.size()));
     }
 
     auto* payload = new IdlePayload{std::move(cb), std::move(snapshot)};

@@ -1,6 +1,7 @@
 #include "audio/player.hpp"
 
 #include "audio/beat_math.hpp"
+#include "util/log.hpp"
 #include "util/safe.hpp"
 
 #include <gst/gst.h>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <memory>
 #include <span>
+#include <string>
 
 namespace radio::audio {
 namespace {
@@ -81,15 +83,37 @@ Player::Player() {
   pipeline_ = gst_element_factory_make("playbin", "player");
   if (pipeline_) {
     g_object_set(pipeline_, "volume", volume_, nullptr);
+    configure_network_buffering();
     build_audio_filter();
     build_audio_sink();
   }
 }
 
+void Player::configure_network_buffering() {
+  if (!pipeline_) {
+    return;
+  }
+  // Enable progressive download + demux buffering for HTTP streams so short
+  // network stalls do not underrun the audio sink.
+  gint flags = 0;
+  g_object_get(pipeline_, "flags", &flags, nullptr);
+  flags |= kPlayFlagDownload | kPlayFlagBuffering;
+  g_object_set(pipeline_, "flags", flags, "buffer-duration",
+               static_cast<gint64>(kNetworkBufferDurationNs), "buffer-size",
+               kNetworkBufferSizeBytes, nullptr);
+}
+
 Player::~Player() {
+  destroying_ = true;
   if (alive_) {
     alive_->store(false);
   }
+  // Drop callbacks before stop() so empty std::function invokes (which throw
+  // bad_function_call and would lazy-start the log writer) cannot run.
+  state_cb_ = {};
+  progress_cb_ = {};
+  eos_cb_ = {};
+  error_cb_ = {};
   stop();
   if (tick_id_) {
     g_source_remove(tick_id_);
@@ -106,10 +130,6 @@ Player::~Player() {
       gst_object_unref(bus);
     }
   }
-  state_cb_ = {};
-  progress_cb_ = {};
-  eos_cb_ = {};
-  error_cb_ = {};
   if (pipeline_) {
     g_object_set(pipeline_, "audio-filter", static_cast<GstElement*>(nullptr),
                  nullptr);
@@ -183,9 +203,10 @@ void Player::build_audio_sink() {
   }
 
   g_object_set(bin, "message-forward", TRUE, nullptr);
-  // Playback queue may buffer; visualizer queue must drop instead of blocking.
+  // Playback queue cushions decode→sink; visualizer must drop, never block.
   g_object_set(q_play, "max-size-buffers", 0, "max-size-bytes", 0,
-               "max-size-time", static_cast<guint64>(GST_SECOND), nullptr);
+               "max-size-time",
+               static_cast<guint64>(kPlayQueueMaxTimeNs), nullptr);
   g_object_set(q_viz, "leaky", 2 /* GST_QUEUE_LEAK_DOWNSTREAM */,
                "max-size-buffers", 1, "max-size-bytes", 0, "max-size-time",
                static_cast<guint64>(0), nullptr);
@@ -233,7 +254,9 @@ void Player::set_error_callback(ErrorCb cb) { error_cb_ = std::move(cb); }
 
 void Player::set_state(State state) {
   state_ = state;
-  util::invoke_nothrow(state_cb_, state_);
+  if (state_cb_) {
+    util::invoke_nothrow(state_cb_, state_);
+  }
 }
 
 void Player::store_spectrum(void* structure_ptr) {
@@ -301,24 +324,56 @@ bool Player::on_bus_message(void* message_ptr) {
   auto* message = static_cast<GstMessage*>(message_ptr);
   switch (GST_MESSAGE_TYPE(message)) {
     case GST_MESSAGE_EOS:
+      util::log_info("playback", "eos position_ns=" +
+                                     std::to_string(position_ns()) +
+                                     " duration_ns=" +
+                                     std::to_string(duration_ns()));
+      buffering_paused_ = false;
       set_state(State::Stopped);
-      util::invoke_nothrow(eos_cb_);
+      if (eos_cb_) {
+        util::invoke_nothrow(eos_cb_);
+      }
       break;
+    case GST_MESSAGE_BUFFERING: {
+      // playbin posts percent while filling network/demux buffers. Pause the
+      // pipeline until full so the sink never underruns; keep app state as
+      // Playing so the UI does not flicker to pause.
+      gint percent = 0;
+      gst_message_parse_buffering(message, &percent);
+      if (percent < 100) {
+        if (state_ == State::Playing && !buffering_paused_) {
+          buffering_paused_ = true;
+          util::log_warn("playback",
+                         "buffering percent=" + std::to_string(percent) +
+                             " position_ns=" + std::to_string(position_ns()) +
+                             " duration_ns=" + std::to_string(duration_ns()));
+          gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_PAUSED);
+        }
+      } else if (buffering_paused_) {
+        buffering_paused_ = false;
+        util::log_info("playback", "buffering complete position_ns=" +
+                                       std::to_string(position_ns()));
+        if (state_ == State::Playing) {
+          gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_PLAYING);
+        }
+      }
+      break;
+    }
     case GST_MESSAGE_WARNING: {
       GError* err = nullptr;
       gchar* debug = nullptr;
       gst_message_parse_warning(message, &err, &debug);
       std::string msg = err ? err->message : "GStreamer warning";
       if (debug && *debug) {
-        msg += " (";
+        msg += " debug=\"";
         msg += debug;
-        msg += ")";
+        msg += "\"";
       }
       if (err) {
         g_error_free(err);
       }
       g_free(debug);
-      util::log_warn("GStreamer: " + msg);
+      util::log_warn("gst", msg);
       break;
     }
     case GST_MESSAGE_ERROR: {
@@ -327,16 +382,20 @@ bool Player::on_bus_message(void* message_ptr) {
       gst_message_parse_error(message, &err, &debug);
       std::string msg = err ? err->message : "GStreamer error";
       if (debug && *debug) {
-        msg += " (";
+        msg += " debug=\"";
         msg += debug;
-        msg += ")";
+        msg += "\"";
       }
       if (err) {
         g_error_free(err);
       }
       g_free(debug);
+      util::log_error("gst", msg);
+      buffering_paused_ = false;
       set_state(State::Stopped);
-      util::invoke_nothrow(error_cb_, msg);
+      if (error_cb_) {
+        util::invoke_nothrow(error_cb_, msg);
+      }
       break;
     }
     case GST_MESSAGE_STATE_CHANGED: {
@@ -349,7 +408,10 @@ bool Player::on_bus_message(void* message_ptr) {
           set_state(State::Playing);
           apply_pending_seek();
         } else if (new_state == GST_STATE_PAUSED && state_ != State::Stopped) {
-          set_state(State::Paused);
+          // Ignore buffering-induced pauses so the UI stays on Playing.
+          if (!buffering_paused_) {
+            set_state(State::Paused);
+          }
           apply_pending_seek();
         }
       }
@@ -373,7 +435,8 @@ bool Player::on_tick() {
   if (gst_element_query_position(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
                                  &pos) &&
       gst_element_query_duration(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
-                                 &dur)) {
+                                 &dur) &&
+      progress_cb_) {
     util::invoke_nothrow(progress_cb_, pos, dur);
   }
   return true;
@@ -445,23 +508,36 @@ void Player::apply_pending_seek() {
 
 void Player::play_uri(const std::string& uri, std::int64_t start_position_ns) {
   if (!pipeline_) {
-    util::invoke_nothrow(error_cb_, std::string{"GStreamer playbin unavailable"});
+    if (error_cb_) {
+      util::invoke_nothrow(error_cb_,
+                           std::string{"GStreamer playbin unavailable"});
+    }
     return;
   }
   if (uri.empty()) {
-    util::invoke_nothrow(error_cb_, std::string{"Missing stream URL"});
+    if (error_cb_) {
+      util::invoke_nothrow(error_cb_, std::string{"Missing stream URL"});
+    }
     return;
   }
 
+  buffering_paused_ = false;
   pending_seek_ns_ = start_position_ns;
+  // Never log the URI — Subsonic stream URLs embed auth tokens.
+  util::log_info("playback",
+                 "play_uri start_ns=" + std::to_string(start_position_ns) +
+                     " volume=" + std::to_string(volume_));
   gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_NULL);
   g_object_set(pipeline_, "uri", uri.c_str(), "volume", volume_, nullptr);
   ensure_bus_and_tick();
   const GstStateChangeReturn ret =
       gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_PLAYING);
   if (ret == GST_STATE_CHANGE_FAILURE) {
+    util::log_error("playback", "play_uri failed to reach PLAYING");
     set_state(State::Stopped);
-    util::invoke_nothrow(error_cb_, std::string{"Failed to start playback"});
+    if (error_cb_) {
+      util::invoke_nothrow(error_cb_, std::string{"Failed to start playback"});
+    }
     return;
   }
   set_state(State::Playing);
@@ -471,6 +547,8 @@ void Player::pause() {
   if (!pipeline_ || state_ != State::Playing) {
     return;
   }
+  util::log_info("playback", "pause position_ns=" + std::to_string(position_ns()));
+  buffering_paused_ = false;
   gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_PAUSED);
   set_state(State::Paused);
 }
@@ -479,6 +557,9 @@ void Player::resume() {
   if (!pipeline_ || state_ != State::Paused) {
     return;
   }
+  util::log_info("playback",
+                 "resume position_ns=" + std::to_string(position_ns()));
+  buffering_paused_ = false;
   gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_PLAYING);
   set_state(State::Playing);
 }
@@ -487,6 +568,10 @@ void Player::stop() {
   if (!pipeline_) {
     return;
   }
+  if (!destroying_) {
+    util::log_info("playback", "stop");
+  }
+  buffering_paused_ = false;
   pending_seek_ns_ = -1;
   gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_NULL);
   set_state(State::Stopped);
@@ -504,6 +589,13 @@ void Player::seek_ns(std::int64_t position_ns) {
   if (!pipeline_ || position_ns < 0) {
     return;
   }
+  util::log_info("playback",
+                 "seek target_ns=" + std::to_string(position_ns) +
+                     " duration_ns=" + std::to_string(duration_ns()) +
+                     " state=" +
+                     (state_ == State::Playing
+                          ? "playing"
+                          : state_ == State::Paused ? "paused" : "stopped"));
   if (state_ == State::Stopped) {
     pending_seek_ns_ = position_ns;
     return;
@@ -559,6 +651,34 @@ void Player::set_eq(const EqSettings& settings) {
 }
 
 double Player::volume() const { return volume_; }
+
+BufferingSettings Player::buffering_settings() const {
+  BufferingSettings out;
+  if (!pipeline_) {
+    return out;
+  }
+  gint flags = 0;
+  gint64 buffer_duration = -1;
+  gint buffer_size = -1;
+  g_object_get(pipeline_, "flags", &flags, "buffer-duration", &buffer_duration,
+               "buffer-size", &buffer_size, nullptr);
+  out.download_enabled = (flags & kPlayFlagDownload) != 0;
+  out.buffering_enabled = (flags & kPlayFlagBuffering) != 0;
+  out.buffer_duration_ns = buffer_duration;
+  out.buffer_size_bytes = buffer_size;
+
+  if (audio_sink_) {
+    GstElement* q_play =
+        gst_bin_get_by_name(GST_BIN(audio_sink_), "play-queue");
+    if (q_play) {
+      guint64 max_time = 0;
+      g_object_get(q_play, "max-size-time", &max_time, nullptr);
+      out.play_queue_max_time_ns = max_time;
+      gst_object_unref(q_play);
+    }
+  }
+  return out;
+}
 
 std::int64_t Player::position_ns() const {
   if (!pipeline_) {

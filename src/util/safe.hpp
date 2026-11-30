@@ -52,9 +52,9 @@ void invoke_nothrow(Fn&& fn, Args&&... args) {
     std::invoke(std::forward<Fn>(fn), std::forward<Args>(args)...);
   } catch (const std::exception& ex) {
     // Keep GTK / GStreamer loops running even if a UI callback throws.
-    log_error(std::string{"Callback exception: "} + ex.what());
+    log_error("app", std::string{"callback exception: "} + ex.what());
   } catch (...) {
-    log_error("Callback exception: unknown");
+    log_error("app", "callback exception: unknown");
   }
 }
 

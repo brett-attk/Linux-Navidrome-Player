@@ -86,6 +86,7 @@ add_executable(radio-tests
   tests/test_beat_math.cpp
   tests/test_scrobble.cpp
   tests/test_library_poller.cpp
+  tests/test_player_buffering.cpp
 )
 
 target_include_directories(radio-tests PRIVATE

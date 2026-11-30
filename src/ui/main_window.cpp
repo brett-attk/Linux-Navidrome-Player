@@ -5,6 +5,7 @@
 #include "ui/cover_loader.hpp"
 #include "ui/eq_dialog.hpp"
 #include "ui/beat_stage.hpp"
+#include "util/log.hpp"
 #include "util/safe.hpp"
 #include "util/scrobble.hpp"
 
@@ -20,6 +21,18 @@ namespace radio::ui {
 namespace {
 
 constexpr std::int64_t kNsPerSec = 1000000000LL;
+
+const char* repeat_label(queue::RepeatMode mode) {
+  switch (mode) {
+    case queue::RepeatMode::All:
+      return "all";
+    case queue::RepeatMode::One:
+      return "one";
+    case queue::RepeatMode::Off:
+      return "off";
+  }
+  return "off";
+}
 
 GtkWidget* make_list_row(const std::string& title, const std::string& subtitle) {
   auto* row = gtk_list_box_row_new();
@@ -114,7 +127,9 @@ MainWindow::MainWindow(AdwApplication* app) : app_(app) {
   });
 
   player_.set_error_callback([this](const std::string& err) {
-    radio::util::log_error("Playback: " + err);
+    radio::util::log_error("playback",
+                           std::string{"player error song_id="} +
+                               current_song_id_ + " msg=\"" + err + "\"");
     if (!ui_alive_) {
       return;
     }
@@ -454,6 +469,9 @@ void MainWindow::build_ui() {
                      gpointer self) -> gboolean {
         auto* w = static_cast<MainWindow*>(self);
         w->seeking_ = true;
+        radio::util::log_info(
+            "ui", "seek fraction=" + std::to_string(value) +
+                      " song_id=" + w->current_song_id_);
         w->player_.seek(value);
         w->seeking_ = false;
         return FALSE;
@@ -636,8 +654,10 @@ void MainWindow::build_ui() {
       volume_scale_, "value-changed",
       G_CALLBACK(+[](GtkRange* range, gpointer self) {
         auto* w = static_cast<MainWindow*>(self);
-        w->player_.set_volume(gtk_range_get_value(range));
-        w->config_.volume = gtk_range_get_value(range);
+        const double vol = gtk_range_get_value(range);
+        w->player_.set_volume(vol);
+        w->config_.volume = vol;
+        radio::util::log_info("ui", "volume=" + std::to_string(vol));
         ConfigStore::save(w->config_);
       }),
       this);
@@ -1056,10 +1076,13 @@ void MainWindow::show_connect_dialog(bool force) {
 
 void MainWindow::connect_with(const AppConfig& cfg) {
   if (cfg.server_url.empty() || cfg.username.empty()) {
+    util::log_warn("ui", "connect missing server_url or username");
     set_status("Server URL and username are required", 5);
     show_connect_dialog(true);
     return;
   }
+  util::log_info("ui", "connecting host=" + cfg.server_url +
+                           " user=" + cfg.username);
   set_status("Connecting…", 0);
   client_.set_credentials(cfg.server_url, cfg.username, cfg.password);
   start_library_poller();
@@ -1068,12 +1091,16 @@ void MainWindow::connect_with(const AppConfig& cfg) {
       return;
     }
     if (err) {
+      util::log_error("ui", "connect failed code=" +
+                                std::to_string(err->code) + " msg=\"" +
+                                err->message + "\"");
       set_status("Connect failed: " +
                      radio::util::friendly_network_message(err->message),
                  5);
       show_connect_dialog(true);
       return;
     }
+    util::log_info("ui", "connected host=" + client_.base_url());
     set_status("Connected to " + client_.base_url());
     restore_playback_session();
     load_home();
@@ -1121,6 +1148,15 @@ void MainWindow::on_library_snapshot(subsonic::LibrarySnapshot snapshot) {
   if (!ui_alive_ || !snapshot.ok) {
     return;
   }
+
+  util::log_info("library",
+                 "snapshot applied artists=" +
+                     std::to_string(snapshot.artists.size()) + " recent=" +
+                     std::to_string(snapshot.home_recent.size()) +
+                     " starred_songs=" +
+                     std::to_string(snapshot.home_starred.songs.size()) +
+                     " random=" +
+                     std::to_string(snapshot.home_random_songs.size()));
 
   // Apply on the main thread only. Never touch the player or abort UI HTTP.
   const bool artists_changed =
@@ -1412,6 +1448,11 @@ void MainWindow::maybe_submit_scrobble(bool force) {
                                force, scrobbled_current_)) {
     return;
   }
+  util::log_info("playback",
+                 "scrobble submit id=" + current_song_id_ +
+                     " force=" + (force ? "true" : "false") +
+                     " position_ns=" + std::to_string(player_.position_ns()) +
+                     " duration_ns=" + std::to_string(player_.duration_ns()));
   client_.scrobble(current_song_id_, true);
   scrobbled_current_ = true;
 }
@@ -1420,6 +1461,8 @@ void MainWindow::play_songs(std::vector<subsonic::Song> songs,
                             std::size_t start_index) {
   maybe_submit_scrobble(false);
   resume_position_ns_ = -1;
+  util::log_info("queue", "replace size=" + std::to_string(songs.size()) +
+                              " start_index=" + std::to_string(start_index));
   queue_.replace(std::move(songs), start_index);
   play_current();
 }
@@ -1487,6 +1530,7 @@ void MainWindow::save_playback_session() {
 void MainWindow::restore_playback_session() {
   const auto session = SessionStore::load();
   if (session.songs.empty() || session.server_url != client_.base_url()) {
+    util::log_info("session", "restore skipped empty_or_host_mismatch");
     return;
   }
   queue_.restore(session.songs, session.order, session.current, session.shuffle,
@@ -1499,6 +1543,13 @@ void MainWindow::restore_playback_session() {
   resume_position_ns_ = std::max<std::int64_t>(session.position_ns, 0);
   current_song_id_ = song->id;
   scrobbled_current_ = false;
+  util::log_info("session",
+                 "restored songs=" + std::to_string(session.songs.size()) +
+                     " index=" + std::to_string(session.current) +
+                     " position_ns=" + std::to_string(resume_position_ns_) +
+                     " song_id=" + song->id + " shuffle=" +
+                     (session.shuffle ? "true" : "false") +
+                     " repeat=" + repeat_label(session.repeat));
   set_now_playing(*song);
   update_song_details(song);
   sync_playing_annotation_controls();
@@ -1525,7 +1576,8 @@ void MainWindow::play_current() {
   }
   const std::string uri = client_.stream_url(song->id);
   if (uri.empty()) {
-    radio::util::log_error("Cannot stream: not connected or missing song id");
+    radio::util::log_error(
+        "playback", "cannot stream: not connected or missing song id");
     set_status("Cannot stream: not connected or missing song id", 5);
     return;
   }
@@ -1537,6 +1589,13 @@ void MainWindow::play_current() {
   sync_playing_song_list_selection();
   const std::int64_t start_ns = resume_position_ns_;
   resume_position_ns_ = -1;
+  util::log_info(
+      "playback",
+      "play_current id=" + song->id + " title=\"" + song->title +
+          "\" artist=\"" + song->artist + "\" album_id=" + song->album_id +
+          " index=" + std::to_string(queue_.current_index()) + "/" +
+          std::to_string(queue_.size()) +
+          " start_ns=" + std::to_string(start_ns));
   player_.play_uri(uri, start_ns);
   // Now-playing notification (does not increment play count).
   client_.scrobble(song->id, false);
@@ -1627,12 +1686,17 @@ void MainWindow::on_toggle_favorite() {
   const bool starred = gtk_toggle_button_get_active(favorite_button_);
   const std::string id = playing->id;
   const auto base = playing->annotations;
+  util::log_info("ui", std::string{"favorite id="} + id +
+                           " starred=" + (starred ? "true" : "false"));
   client_.set_starred(id, starred, [this, id, starred, base](
                                        std::optional<subsonic::ClientError> err) {
     if (!ui_alive_) {
       return;
     }
     if (err) {
+      util::log_error("ui", "favorite failed id=" + id + " code=" +
+                                std::to_string(err->code) + " msg=\"" +
+                                err->message + "\"");
       set_status("Favorite update failed: " +
                      radio::util::friendly_network_message(err->message),
                  5);
@@ -1660,12 +1724,16 @@ void MainWindow::on_set_rating(int rating) {
   rating = std::clamp(rating, 0, 5);
   const std::string id = playing->id;
   const auto base = playing->annotations;
+  util::log_info("ui", "rating id=" + id + " value=" + std::to_string(rating));
   client_.set_rating(id, rating, [this, id, rating, base](
                                      std::optional<subsonic::ClientError> err) {
     if (!ui_alive_) {
       return;
     }
     if (err) {
+      util::log_error("ui", "rating failed id=" + id + " code=" +
+                                std::to_string(err->code) + " msg=\"" +
+                                err->message + "\"");
       set_status("Rating update failed: " +
                      radio::util::friendly_network_message(err->message),
                  5);
@@ -1682,6 +1750,7 @@ void MainWindow::on_set_rating(int rating) {
 }
 
 void MainWindow::on_prev() {
+  util::log_info("ui", "prev song_id=" + current_song_id_);
   maybe_submit_scrobble(false);
   if (queue_.previous()) {
     play_current();
@@ -1689,6 +1758,12 @@ void MainWindow::on_prev() {
 }
 
 void MainWindow::on_play_pause() {
+  util::log_info("ui", std::string{"play_pause state="} +
+                           (player_.state() == audio::State::Playing
+                                ? "playing"
+                                : player_.state() == audio::State::Paused
+                                      ? "paused"
+                                      : "stopped"));
   if (player_.state() == audio::State::Stopped) {
     if (queue_.current()) {
       play_current();
@@ -1702,10 +1777,12 @@ void MainWindow::on_play_pause() {
 }
 
 void MainWindow::on_next() {
+  util::log_info("ui", "next song_id=" + current_song_id_);
   maybe_submit_scrobble(false);
   if (queue_.next()) {
     play_current();
   } else {
+    util::log_info("queue", "end of queue");
     player_.stop();
     current_song_id_.clear();
     resume_position_ns_ = -1;
@@ -1724,17 +1801,24 @@ void MainWindow::on_shuffle() {
   if (updating_annotation_ui_) {
     return;
   }
-  queue_.set_shuffle(gtk_toggle_button_get_active(shuffle_button_));
+  const bool on = gtk_toggle_button_get_active(shuffle_button_);
+  util::log_info("queue", std::string{"shuffle="} + (on ? "true" : "false"));
+  queue_.set_shuffle(on);
   save_playback_session();
 }
 
 void MainWindow::on_repeat() {
   queue_.cycle_repeat();
+  util::log_info("queue",
+                 std::string{"repeat="} + repeat_label(queue_.repeat()));
   sync_transport_buttons();
   save_playback_session();
 }
 
 void MainWindow::apply_eq_settings(const audio::EqSettings& settings) {
+  util::log_info("ui", std::string{"eq enabled="} +
+                           (settings.enabled ? "true" : "false") +
+                           " preset=\"" + settings.preset + "\"");
   config_.eq = settings;
   player_.set_eq(settings);
   ConfigStore::save(config_);
@@ -1751,6 +1835,7 @@ void MainWindow::on_open_eq() {
   if (!ui_alive_ || !window_) {
     return;
   }
+  util::log_info("ui", "open eq dialog");
   auto* dialog = new EqDialog(
       GTK_WINDOW(window_), config_.eq,
       [this](const audio::EqSettings& settings) { apply_eq_settings(settings); });
@@ -1761,7 +1846,10 @@ void MainWindow::on_toggle_minimal_player() {
   if (updating_minimal_ui_ || !GTK_IS_TOGGLE_BUTTON(minimal_button_)) {
     return;
   }
-  set_minimal_player(gtk_toggle_button_get_active(minimal_button_));
+  const bool minimal = gtk_toggle_button_get_active(minimal_button_);
+  util::log_info("ui", std::string{"minimal_player="} +
+                           (minimal ? "true" : "false"));
+  set_minimal_player(minimal);
   ConfigStore::save(config_);
 }
 

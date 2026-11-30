@@ -145,7 +145,19 @@ Saved settings live on your machine only:
 | Server login | `~/.config/radio-player/config.json` |
 | Last queue / playback position | `~/.config/radio-player/session.json` |
 | Downloaded album art | `~/.cache/radio-player/covers/` |
-| Warnings / errors log | `~/.local/state/radio-player/radio-player.log` |
+| App log (actions + diagnostics) | `~/.local/state/radio-player/radio-player.log` |
+
+### Logging
+
+The player writes an async, rotating log for bug reports and root-cause analysis.
+
+- **Levels:** `DEBUG`, `INFO`, `WARN`, `ERROR` (default minimum: `INFO`)
+- **Format:** `<utc> [<LEVEL>] [<category>] <message>` with `key=value` fields
+- **Categories:** `app`, `ui`, `playback`, `queue`, `http`, `library`, `session`, `config`, `gst`
+- **Verbosity:** set `RADIO_LOG_LEVEL=debug|info|warn|error` before launching
+- **Secrets:** passwords, auth tokens, and full stream/API URLs are never logged
+
+When reporting a bug, attach `~/.local/state/radio-player/radio-player.log` from the affected run (the startup line includes `pid=` and `run=`).
 
 ---
 

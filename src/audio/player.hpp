@@ -24,6 +24,24 @@ struct BeatLevels {
   float overall = 0.0f;  // 0..1
 };
 
+// Network + decode cushion targets for smooth HTTP streaming.
+// playbin flag bits match GstPlayFlags (download=1<<7, buffering=1<<8).
+inline constexpr int kPlayFlagDownload = 1 << 7;
+inline constexpr int kPlayFlagBuffering = 1 << 8;
+inline constexpr std::int64_t kNetworkBufferDurationNs =
+    10LL * 1000000000LL;                 // 10s progressive preroll/rebuffer
+inline constexpr int kNetworkBufferSizeBytes = 4 * 1024 * 1024;  // 4 MiB
+inline constexpr std::uint64_t kPlayQueueMaxTimeNs =
+    3ULL * 1000000000ULL;  // 3s post-decode sink cushion
+
+struct BufferingSettings {
+  bool download_enabled = false;
+  bool buffering_enabled = false;
+  std::int64_t buffer_duration_ns = -1;
+  int buffer_size_bytes = -1;
+  std::uint64_t play_queue_max_time_ns = 0;  // 0 if play-queue absent
+};
+
 // Thin C++ wrapper around GStreamer playbin + equalizer-10bands.
 // Spectrum analysis runs on a leaky side-chain so it cannot block playback.
 class Player {
@@ -62,6 +80,9 @@ class Player {
 
   State state() const { return state_; }
 
+  // Snapshot of live playbin/sink buffering props (for diagnostics/tests).
+  BufferingSettings buffering_settings() const;
+
   // Thread-safe snapshot for visualizers. Returns true when new analyzer
   // data arrived since the previous successful pull.
   bool pull_beat_levels(BeatLevels& out);
@@ -75,6 +96,7 @@ class Player {
   void apply_eq_to_element();
   void build_audio_filter();
   void build_audio_sink();
+  void configure_network_buffering();
   void store_spectrum(void* structure);
   int on_bus_sync(void* message);
 
@@ -86,6 +108,9 @@ class Player {
   State state_ = State::Stopped;
   double volume_ = 0.8;
   std::int64_t pending_seek_ns_ = -1;
+  // Pipeline paused to refill network buffers while app state stays Playing.
+  bool buffering_paused_ = false;
+  bool destroying_ = false;
   EqSettings eq_;
   std::shared_ptr<std::atomic<bool>> alive_;
 

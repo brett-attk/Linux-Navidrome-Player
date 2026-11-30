@@ -78,9 +78,9 @@ AppConfig ConfigStore::load() {
     }
   } catch (const std::exception& ex) {
     // Keep defaults on parse errors.
-    util::log_warn(std::string{"Config load failed: "} + ex.what());
+    util::log_warn("config", std::string{"load failed: "} + ex.what());
   } catch (...) {
-    util::log_warn("Config load failed: unknown error");
+    util::log_warn("config", "load failed: unknown error");
   }
   return cfg;
 }

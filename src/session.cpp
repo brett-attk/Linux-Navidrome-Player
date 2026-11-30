@@ -141,10 +141,10 @@ PlaybackSession SessionStore::load() {
       }
     }
   } catch (const std::exception& ex) {
-    util::log_warn(std::string{"Session load failed: "} + ex.what());
+    util::log_warn("session", std::string{"load failed: "} + ex.what());
     return PlaybackSession{};
   } catch (...) {
-    util::log_warn("Session load failed: unknown error");
+    util::log_warn("session", "load failed: unknown error");
     return PlaybackSession{};
   }
   return session;
