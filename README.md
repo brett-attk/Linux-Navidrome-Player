@@ -122,11 +122,13 @@ cmake --build build -j"$(nproc)"
 
 ---
 
-## 5. Run
+## 5. Run (from the build tree)
 
 ```bash
 ./build/radio-player
 ```
+
+To install it into your user app menu (Activities / launcher) with the retro radio icon, see [§7 Install so it appears with your other apps](#7-install-so-it-appears-with-your-other-apps).
 
 ### First-time connection
 
@@ -193,40 +195,54 @@ Or run the test binary directly:
 
 ## 7. Install so it appears with your other apps
 
-To put **Radio Player** in your desktop app menu (Activities / Application launcher) with its icon, install the binary, `.desktop` entry, and icon theme files under your user prefix.
+Install **Radio Player** for your user account so it shows up in the system app menu (GNOME Activities, KDE Application Launcher, etc.) with the retro radio icon. No root/`sudo` required.
 
-Set the install prefix **when configuring** (so the menu entry’s `Exec=` path is correct), then build and install:
+### Steps (user-local install)
+
+From the project root:
 
 ```bash
+# 1) Configure with your user prefix (so the menu Exec= path is correct)
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+
+# 2) Build
 cmake --build build -j"$(nproc)"
+
+# 3) Install binary, .desktop entry, and icons
 cmake --install build
+
+# 4) Refresh desktop/icon caches (ignore errors if a tool is missing)
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 ```
 
-That installs:
+### What gets installed
 
 | What | Where |
 |------|--------|
 | Binary | `~/.local/bin/radio-player` |
 | App menu entry | `~/.local/share/applications/ai.workspace.radioplayer.desktop` |
-| Icons | `~/.local/share/icons/hicolor/*/apps/ai.workspace.radioplayer.*` |
+| Icons (retro radio) | `~/.local/share/icons/hicolor/*/apps/ai.workspace.radioplayer.*` |
 
-Refresh desktop and icon caches (safe to ignore errors if those tools are missing):
+### Launch it
 
-```bash
-update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
-gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
-```
-
-Then search for **Radio Player** in your app menu — it should show with the radio icon. You can also run:
+1. Open your app menu / Activities overview.
+2. Search for **Radio Player** — it should appear with the wooden retro radio icon.
+3. Or run from a terminal:
 
 ```bash
 ~/.local/bin/radio-player
 ```
 
-Ensure `~/.local/bin` is on your `PATH` if you launch from a terminal.
+If the terminal says “command not found”, add `~/.local/bin` to your `PATH` (many distros already do this after a new login). Example for bash — add to `~/.bashrc` then open a new terminal:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+If the icon looks stale after reinstalling, log out/in or run the `gtk-update-icon-cache` line again.
 
 ### System-wide install (optional)
 
@@ -249,6 +265,7 @@ rm -f "$HOME/.local/share/icons/hicolor/"*/apps/ai.workspace.radioplayer.*
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 ```
+
 ---
 
 ## Features

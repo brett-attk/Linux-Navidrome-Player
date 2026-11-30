@@ -1,27 +1,36 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Radio Player">
   <defs>
-    <linearGradient id="cabinet" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#8B5A2B"/>
-      <stop offset="45%" stop-color="#6B3F1F"/>
-      <stop offset="100%" stop-color="#4A2A14"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2A221C"/>
+      <stop offset="100%" stop-color="#15110E"/>
     </linearGradient>
-    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#2A2118"/>
-      <stop offset="100%" stop-color="#14100C"/>
+    <linearGradient id="wood" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C48A4A"/>
+      <stop offset="40%" stop-color="#9A6232"/>
+      <stop offset="100%" stop-color="#5E3518"/>
+    </linearGradient>
+    <linearGradient id="woodEdge" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E0B070" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#2A1408" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2C241C"/>
+      <stop offset="100%" stop-color="#120E0A"/>
     </linearGradient>
     <linearGradient id="brass" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#F4D27A"/>
-      <stop offset="50%" stop-color="#C9963A"/>
-      <stop offset="100%" stop-color="#8A641F"/>
+      <stop offset="0%" stop-color="#F6DF9A"/>
+      <stop offset="45%" stop-color="#D4A84A"/>
+      <stop offset="100%" stop-color="#7A5618"/>
     </linearGradient>
-    <radialGradient id="amber" cx="50%" cy="45%" r="55%">
-      <stop offset="0%" stop-color="#FFE08A"/>
-      <stop offset="55%" stop-color="#F0A020"/>
-      <stop offset="100%" stop-color="#A85A00"/>
+    <radialGradient id="dial" cx="42%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#FFE9A8"/>
+      <stop offset="45%" stop-color="#F0A828"/>
+      <stop offset="100%" stop-color="#8A4A00"/>
     </radialGradient>
-    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="1.4" result="b"/>
+    <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="1.6" result="b"/>
       <feMerge>
         <feMergeNode in="b"/>
         <feMergeNode in="SourceGraphic"/>
@@ -30,46 +39,52 @@
   </defs>
 
   <!-- App tile -->
-  <rect x="4" y="4" width="120" height="120" rx="28" fill="#1B1714"/>
-
-  <!-- Radio cabinet -->
-  <rect x="18" y="34" width="92" height="62" rx="10" fill="url(#cabinet)"/>
-  <rect x="22" y="38" width="84" height="54" rx="8" fill="url(#face)"/>
-
-  <!-- Speaker grille -->
-  <g stroke="#6A4A2A" stroke-width="1.6" stroke-linecap="round">
-    <line x1="28" y1="48" x2="58" y2="48"/>
-    <line x1="28" y1="54" x2="58" y2="54"/>
-    <line x1="28" y1="60" x2="58" y2="60"/>
-    <line x1="28" y1="66" x2="58" y2="66"/>
-    <line x1="28" y1="72" x2="58" y2="72"/>
-    <line x1="28" y1="78" x2="58" y2="78"/>
-  </g>
-
-  <!-- Tuning dial -->
-  <circle cx="84" cy="58" r="16" fill="url(#amber)" filter="url(#glow)"/>
-  <circle cx="84" cy="58" r="16" fill="none" stroke="url(#brass)" stroke-width="2.4"/>
-  <circle cx="84" cy="58" r="2.2" fill="#3A2208"/>
-  <line x1="84" y1="58" x2="93" y2="48" stroke="#3A2208" stroke-width="2" stroke-linecap="round"/>
-  <g fill="#6B4010" opacity="0.55">
-    <circle cx="84" cy="45" r="1"/>
-    <circle cx="95" cy="58" r="1"/>
-    <circle cx="84" cy="71" r="1"/>
-    <circle cx="73" cy="58" r="1"/>
-  </g>
-
-  <!-- Knobs -->
-  <circle cx="72" cy="82" r="4.2" fill="url(#brass)"/>
-  <circle cx="84" cy="82" r="4.2" fill="url(#brass)"/>
-  <circle cx="96" cy="82" r="4.2" fill="url(#brass)"/>
-  <circle cx="72" cy="82" r="1.3" fill="#3A2208"/>
-  <circle cx="84" cy="82" r="1.3" fill="#3A2208"/>
-  <circle cx="96" cy="82" r="1.3" fill="#3A2208"/>
-
-  <!-- Power lamp -->
-  <circle cx="32" cy="84" r="2.4" fill="#5CFF7A" filter="url(#glow)"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#tile)"/>
 
   <!-- Antenna -->
-  <path d="M40 34 L40 22 L56 14" fill="none" stroke="url(#brass)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="56" cy="14" r="2.2" fill="url(#brass)"/>
+  <path d="M38 36 L38 18 L62 10" fill="none" stroke="url(#brass)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="62" cy="10" r="3.2" fill="url(#brass)"/>
+
+  <!-- Cabinet body -->
+  <rect x="16" y="36" width="96" height="70" rx="12" fill="url(#wood)"/>
+  <rect x="16" y="36" width="96" height="70" rx="12" fill="url(#woodEdge)"/>
+  <!-- Inner bevel -->
+  <rect x="22" y="42" width="84" height="58" rx="8" fill="url(#panel)"/>
+
+  <!-- Speaker grille (left) -->
+  <rect x="28" y="48" width="34" height="36" rx="4" fill="#0C0907"/>
+  <g stroke="#8B6238" stroke-width="2" stroke-linecap="round" opacity="0.9">
+    <line x1="32" y1="54" x2="58" y2="54"/>
+    <line x1="32" y1="60" x2="58" y2="60"/>
+    <line x1="32" y1="66" x2="58" y2="66"/>
+    <line x1="32" y1="72" x2="58" y2="72"/>
+    <line x1="32" y1="78" x2="58" y2="78"/>
+  </g>
+
+  <!-- Amber tuning dial (right) -->
+  <circle cx="90" cy="62" r="18" fill="url(#dial)" filter="url(#softGlow)"/>
+  <circle cx="90" cy="62" r="18" fill="none" stroke="url(#brass)" stroke-width="3"/>
+  <circle cx="90" cy="62" r="14.5" fill="none" stroke="#6B3E08" stroke-width="0.8" opacity="0.35"/>
+  <!-- Tick marks -->
+  <g stroke="#4A2808" stroke-width="1.6" stroke-linecap="round" opacity="0.7">
+    <line x1="90" y1="48" x2="90" y2="51"/>
+    <line x1="102" y1="62" x2="99" y2="62"/>
+    <line x1="90" y1="76" x2="90" y2="73"/>
+    <line x1="78" y1="62" x2="81" y2="62"/>
+  </g>
+  <!-- Needle -->
+  <line x1="90" y1="62" x2="100" y2="50" stroke="#2A1606" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="90" cy="62" r="2.6" fill="#2A1606"/>
+
+  <!-- Brass knobs -->
+  <circle cx="76" cy="90" r="5" fill="url(#brass)"/>
+  <circle cx="90" cy="90" r="5" fill="url(#brass)"/>
+  <circle cx="104" cy="90" r="5" fill="url(#brass)"/>
+  <circle cx="76" cy="90" r="1.6" fill="#2A1606"/>
+  <circle cx="90" cy="90" r="1.6" fill="#2A1606"/>
+  <circle cx="104" cy="90" r="1.6" fill="#2A1606"/>
+
+  <!-- Power lamp -->
+  <circle cx="34" cy="90" r="3" fill="#6CFF88" filter="url(#softGlow)"/>
+  <circle cx="34" cy="90" r="1.2" fill="#D8FFE0"/>
 </svg>
