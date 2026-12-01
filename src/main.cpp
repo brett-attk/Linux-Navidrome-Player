@@ -32,12 +32,25 @@ void on_activate(GApplication* app, gpointer) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // GTK's default Vulkan renderer crashes in libvulkan_radeon.so (null write
+  // at offset 8) when a surface is resized. Karaoke fullscreen and the
+  // equalizer dialog both do that. The GL renderer does not. An explicit
+  // GSK_RENDERER in the environment still wins.
+  if (g_getenv("GSK_RENDERER") == nullptr) {
+    g_setenv("GSK_RENDERER", "gl", TRUE);
+  }
   radio::util::log_init();
+  radio::util::log_install_crash_handlers();
+  radio::util::log_install_glib_logger();
   adw_init();
   g_set_prgname(radio::kAppIconName);
   g_set_application_name("Radio Player");
   radio::util::log_info("app", "log_path=" + radio::util::log_path() +
                                    " run_id=" + radio::util::log_run_id());
+  const char* gsk_renderer = g_getenv("GSK_RENDERER");
+  radio::util::log_info("app", std::string{"gsk_renderer="} +
+                                   (gsk_renderer != nullptr ? gsk_renderer
+                                                            : "default"));
   radio::util::log_info("app", "purging expired cover cache");
   radio::cache::CoverCache::purge_expired();
   auto* app = adw_application_new(radio::kAppIconName,

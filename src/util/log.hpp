@@ -15,6 +15,18 @@ enum class LogLevel { Debug, Info, Warning, Error };
 void log_init();
 void log_shutdown();
 
+// After log_init(). Fatal signals (with the fault address, the library that
+// owned the instruction, and a backtrace), SIGTERM/SIGINT/SIGHUP, and
+// uncaught exceptions are appended with write(), not the background queue,
+// so a crash cannot drop them. A process that exits without log_shutdown()
+// leaves an "exit without log_shutdown" line. SIGKILL cannot be caught.
+void log_install_crash_handlers();
+
+// After log_init(). Copies GLib, GTK, and GDK warnings and worse into this
+// log. Critical and error messages are written synchronously because GLib
+// may abort as soon as the handler returns.
+void log_install_glib_logger();
+
 // Override path (used by tests). Call before log_init(), or instead of it
 // via log_init_for_test().
 void log_set_path_for_test(std::string path);

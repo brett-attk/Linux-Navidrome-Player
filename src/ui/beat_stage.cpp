@@ -249,6 +249,7 @@ BeatStage::BeatStage() {
 BeatStage::~BeatStage() { detach(); }
 
 void BeatStage::detach() {
+  set_foreground(nullptr);
   destroy_gl_resources();
   if (GTK_IS_DRAWING_AREA(area_)) {
     gtk_drawing_area_set_draw_func(area_, nullptr, nullptr, nullptr);
@@ -315,6 +316,10 @@ void BeatStage::set_active(bool active) {
   if (!active) {
     clear_transient();
     queue_redraw();
+  } else if (effect_locked_) {
+    // Keep the pinned effect, including across fullscreen where set_active
+    // runs again. A spent timer must not roll a new animation.
+    effect_alpha_ = 1.0f;
   } else if (effect_timer_ <= 0.0f) {
     pick_next_effect();
   }
@@ -2383,7 +2388,9 @@ void BeatStage::ensure_gl_area() {
   gtk_gl_area_set_auto_render(gl_area_, FALSE);
   gtk_widget_set_hexpand(GTK_WIDGET(gl_area_), TRUE);
   gtk_widget_set_vexpand(GTK_WIDGET(gl_area_), TRUE);
-  gtk_widget_set_cursor_from_name(GTK_WIDGET(gl_area_), "pointer");
+  if (!presentation_) {
+    gtk_widget_set_cursor_from_name(GTK_WIDGET(gl_area_), "pointer");
+  }
   g_signal_connect_swapped(gl_area_, "realize",
                            G_CALLBACK(+[](gpointer self) {
                              static_cast<BeatStage*>(self)->on_gl_realize();
@@ -2462,7 +2469,62 @@ void BeatStage::bind_click_toggle(GtkWidget* target) {
 }
 
 void BeatStage::on_stage_clicked() {
+  if (presentation_) {
+    return;
+  }
   set_effect_locked(!effect_locked_);
+}
+
+void BeatStage::set_foreground(GtkWidget* widget) {
+  if (foreground_ == widget) {
+    return;
+  }
+  if (GTK_IS_WIDGET(foreground_) && GTK_IS_WIDGET(root_) &&
+      gtk_widget_get_parent(foreground_) == root_) {
+    gtk_widget_unparent(foreground_);
+  }
+  foreground_ = nullptr;
+  if (!GTK_IS_WIDGET(widget) || !GTK_IS_OVERLAY(root_)) {
+    return;
+  }
+  if (gtk_widget_get_parent(widget) != nullptr) {
+    gtk_widget_unparent(widget);
+  }
+  gtk_overlay_add_overlay(GTK_OVERLAY(root_), widget);
+  gtk_widget_set_hexpand(widget, TRUE);
+  gtk_widget_set_vexpand(widget, TRUE);
+  gtk_widget_set_halign(widget, GTK_ALIGN_FILL);
+  gtk_widget_set_valign(widget, GTK_ALIGN_FILL);
+  gtk_widget_set_can_target(widget, FALSE);
+  foreground_ = widget;
+}
+
+void BeatStage::set_presentation(bool enabled) {
+  presentation_ = enabled;
+  util::log_info("beat",
+                 std::string{"presentation="} + (enabled ? "true" : "false") +
+                     " effect_lock=" + (effect_locked_ ? "true" : "false") +
+                     " effect=" + effect_name(effect_));
+  update_lock_ui();
+  apply_stage_cursor();
+}
+
+void BeatStage::apply_stage_cursor() {
+  auto apply = [this](GtkWidget* widget) {
+    if (!GTK_IS_WIDGET(widget)) {
+      return;
+    }
+    if (presentation_) {
+      // Inherit the window cursor so fullscreen can hide the pointer.
+      gtk_widget_set_cursor(widget, nullptr);
+    } else {
+      gtk_widget_set_cursor_from_name(widget, "pointer");
+    }
+  };
+  apply(root_);
+  apply(stage_stack_);
+  apply(GTK_WIDGET(area_));
+  apply(GTK_WIDGET(gl_area_));
 }
 
 void BeatStage::advance_effect() {
@@ -2495,16 +2557,25 @@ void BeatStage::set_effect_locked(bool locked) {
 void BeatStage::update_lock_ui() {
   if (GTK_IS_WIDGET(lock_icon_)) {
     gtk_widget_set_visible(lock_icon_, effect_locked_ ? TRUE : FALSE);
+    gtk_widget_set_tooltip_text(
+        lock_icon_, presentation_
+                        ? nullptr
+                        : "Animation locked — click the stage to unlock");
   }
-  if (GTK_IS_WIDGET(root_)) {
-    const std::string tip =
-        effect_locked_
-            ? std::string{"Animation: "} + effect_label(effect_) +
-                  " (locked) — click to resume · Ctrl+Shift+A next"
-            : std::string{"Animation: "} + effect_label(effect_) +
-                  " — click to lock · Ctrl+Shift+A next";
-    gtk_widget_set_tooltip_text(root_, tip.c_str());
+  if (!GTK_IS_WIDGET(root_)) {
+    return;
   }
+  if (presentation_) {
+    gtk_widget_set_tooltip_text(root_, nullptr);
+    return;
+  }
+  const std::string tip =
+      effect_locked_
+          ? std::string{"Animation: "} + effect_label(effect_) +
+                " (locked) — click to resume · Ctrl+Shift+A next"
+          : std::string{"Animation: "} + effect_label(effect_) +
+                " — click to lock · Ctrl+Shift+A next";
+  gtk_widget_set_tooltip_text(root_, tip.c_str());
 }
 
 void BeatStage::ensure_gl_text_resources() {

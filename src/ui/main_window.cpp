@@ -34,6 +34,48 @@ const char* repeat_label(queue::RepeatMode mode) {
   return "off";
 }
 
+// Parent holds the only ref. Keep the widget alive across the move.
+void reparent_to_overlay(GtkWidget* widget, GtkOverlay* overlay) {
+  if (!GTK_IS_WIDGET(widget) || !GTK_IS_OVERLAY(overlay)) {
+    return;
+  }
+  g_object_ref(widget);
+  if (GtkWidget* parent = gtk_widget_get_parent(widget)) {
+    if (GTK_IS_STACK(parent)) {
+      gtk_stack_remove(GTK_STACK(parent), widget);
+    } else {
+      gtk_widget_unparent(widget);
+    }
+  }
+  gtk_overlay_set_child(overlay, widget);
+  g_object_unref(widget);
+}
+
+void reparent_to_stack(GtkWidget* widget, GtkStack* stack, const char* name) {
+  if (!GTK_IS_WIDGET(widget) || !GTK_IS_STACK(stack) || name == nullptr) {
+    return;
+  }
+  g_object_ref(widget);
+  if (GtkWidget* parent = gtk_widget_get_parent(widget)) {
+    if (GTK_IS_OVERLAY(parent) &&
+        gtk_overlay_get_child(GTK_OVERLAY(parent)) == widget) {
+      gtk_overlay_set_child(GTK_OVERLAY(parent), nullptr);
+    } else if (GTK_IS_STACK(parent)) {
+      gtk_stack_remove(GTK_STACK(parent), widget);
+    } else {
+      gtk_widget_unparent(widget);
+    }
+  }
+  GtkWidget* existing = gtk_stack_get_child_by_name(stack, name);
+  if (existing && existing != widget) {
+    gtk_stack_remove(stack, existing);
+  }
+  if (gtk_widget_get_parent(widget) != GTK_WIDGET(stack)) {
+    gtk_stack_add_named(stack, widget, name);
+  }
+  g_object_unref(widget);
+}
+
 GtkWidget* make_list_row(const std::string& title, const std::string& subtitle) {
   auto* row = gtk_list_box_row_new();
   auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
@@ -117,6 +159,9 @@ MainWindow::MainWindow(AdwApplication* app, bool opengl_home_fx)
     update_progress_labels(pos, dur);
     if (lyrics_window_) {
       lyrics_window_->set_position_ns(pos, player_.output_latency_ns());
+    }
+    if (karaoke_overlay_) {
+      karaoke_overlay_->set_position_ns(pos, player_.output_latency_ns());
     }
     // Submit once the listen threshold is crossed, even before track end.
     maybe_submit_scrobble(false);
@@ -204,6 +249,9 @@ void MainWindow::on_ui_destroyed() {
   if (!ui_alive_) {
     return;
   }
+  if (karaoke_fullscreen_) {
+    leave_karaoke_fullscreen();
+  }
   ui_alive_ = false;
   ++home_generation_;
   if (status_clear_id_) {
@@ -224,6 +272,9 @@ void MainWindow::on_ui_destroyed() {
     beat_stage_->detach();
     beat_stage_.reset();
   }
+  karaoke_overlay_.reset();
+  karaoke_layer_ = nullptr;
+  content_stack_ = nullptr;
   try {
     save_playback_session();
   } catch (...) {
@@ -249,6 +300,7 @@ void MainWindow::on_ui_destroyed() {
   minimal_button_ = nullptr;
   eq_button_ = nullptr;
   lyrics_button_ = nullptr;
+  karaoke_button_ = nullptr;
   rating_box_ = nullptr;
   clear_rating_button_ = nullptr;
   volume_box_ = nullptr;
@@ -317,7 +369,19 @@ void MainWindow::build_ui() {
   adw_header_bar_pack_end(ADW_HEADER_BAR(header), GTK_WIDGET(status_label_));
 
   auto* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  adw_toolbar_view_set_content(toolbar_view_, outer);
+  content_stack_ = GTK_STACK(gtk_stack_new());
+  gtk_stack_set_transition_type(content_stack_, GTK_STACK_TRANSITION_TYPE_NONE);
+  gtk_widget_set_hexpand(GTK_WIDGET(content_stack_), TRUE);
+  gtk_widget_set_vexpand(GTK_WIDGET(content_stack_), TRUE);
+  gtk_stack_add_named(content_stack_, outer, "player");
+
+  karaoke_layer_ = gtk_overlay_new();
+  gtk_widget_set_hexpand(karaoke_layer_, TRUE);
+  gtk_widget_set_vexpand(karaoke_layer_, TRUE);
+  gtk_widget_add_css_class(karaoke_layer_, "karaoke-layer");
+  karaoke_overlay_ = std::make_unique<KaraokeOverlay>();
+  gtk_stack_add_named(content_stack_, karaoke_layer_, "karaoke");
+  adw_toolbar_view_set_content(toolbar_view_, GTK_WIDGET(content_stack_));
 
   browse_paned_ = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
   gtk_widget_set_vexpand(browse_paned_, TRUE);
@@ -649,6 +713,13 @@ void MainWindow::build_ui() {
   gtk_widget_set_sensitive(GTK_WIDGET(lyrics_button_), FALSE);
   gtk_box_append(GTK_BOX(end_controls), GTK_WIDGET(lyrics_button_));
 
+  karaoke_button_ =
+      GTK_BUTTON(gtk_button_new_from_icon_name("view-fullscreen-symbolic"));
+  gtk_widget_set_tooltip_text(GTK_WIDGET(karaoke_button_), "Karaoke fullscreen");
+  gtk_widget_add_css_class(GTK_WIDGET(karaoke_button_), "circular");
+  gtk_widget_set_size_request(GTK_WIDGET(karaoke_button_), 44, 44);
+  gtk_box_append(GTK_BOX(end_controls), GTK_WIDGET(karaoke_button_));
+
   auto* css = gtk_css_provider_new();
   gtk_css_provider_load_from_string(
       css,
@@ -679,6 +750,16 @@ void MainWindow::build_ui() {
       ".beat-stage-lock {"
       "  color: rgba(230, 235, 245, 0.75);"
       "  -gtk-icon-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);"
+      "}"
+      ".beat-stage.beat-stage-fill {"
+      "  border-radius: 0;"
+      "  margin: 0;"
+      "}"
+      ".beat-stage-fill .beat-stage-viewport {"
+      "  border-radius: 0;"
+      "}"
+      ".karaoke-layer {"
+      "  background-color: #080a14;"
       "}");
   gtk_style_context_add_provider_for_display(
       gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
@@ -695,6 +776,25 @@ void MainWindow::build_ui() {
                              static_cast<MainWindow*>(self)->on_toggle_lyrics();
                            }),
                            this);
+  g_signal_connect_swapped(karaoke_button_, "clicked",
+                           G_CALLBACK(+[](gpointer self) {
+                             static_cast<MainWindow*>(self)
+                                 ->on_toggle_karaoke_fullscreen();
+                           }),
+                           this);
+  g_signal_connect(
+      window_, "notify::fullscreened",
+      G_CALLBACK(+[](GObject*, GParamSpec*, gpointer self) {
+        auto* w = static_cast<MainWindow*>(self);
+        if (!w->ui_alive_ || w->leaving_karaoke_ || !w->karaoke_fullscreen_) {
+          return;
+        }
+        if (GTK_IS_WINDOW(w->window_) &&
+            !gtk_window_is_fullscreen(GTK_WINDOW(w->window_))) {
+          w->leave_karaoke_fullscreen();
+        }
+      }),
+      this);
   g_signal_connect_swapped(minimal_button_, "toggled",
                            G_CALLBACK(+[](gpointer self) {
                              static_cast<MainWindow*>(self)
@@ -1689,6 +1789,9 @@ void MainWindow::play_current() {
   if (lyrics_window_ && lyrics_window_->is_open()) {
     lyrics_window_->show_loading(song->artist, song->title);
   }
+  if (karaoke_overlay_) {
+    karaoke_overlay_->show_loading(song->artist, song->title);
+  }
   player_.play_uri(uri, start_ns);
   lyrics_service_.request(*song);
   // Now-playing notification (does not increment play count).
@@ -1893,6 +1996,9 @@ void MainWindow::on_next() {
     }
     if (beat_stage_) {
       beat_stage_->set_track_info({}, {}, {});
+    }
+    if (karaoke_overlay_) {
+      karaoke_overlay_->show_status("Nothing playing");
     }
     sync_playing_annotation_controls();
     SessionStore::clear();
@@ -2104,6 +2210,11 @@ void MainWindow::on_lyrics_ready(
       lyrics_window_->set_position_ns(player_.position_ns(),
                                      player_.output_latency_ns());
     }
+    if (karaoke_overlay_) {
+      karaoke_overlay_->set_document(current_lyrics_);
+      karaoke_overlay_->set_position_ns(player_.position_ns(),
+                                       player_.output_latency_ns());
+    }
     if (no_alternate) {
       set_status("Couldn’t load that lyrics source", 4);
     } else if (fetch_error && panel_open) {
@@ -2123,9 +2234,6 @@ void MainWindow::on_lyrics_ready(
 
   current_lyrics_ = {};
   set_lyrics_button_available(false);
-  if (!panel_open) {
-    return;
-  }
 
   std::string message = "No lyrics found for this track.";
   if (doc.status == lyrics::LyricsStatus::Instrumental || doc.instrumental) {
@@ -2134,6 +2242,12 @@ void MainWindow::on_lyrics_ready(
     message = "Lyrics were removed for this track.";
   } else if (fetch_error) {
     message = "Unable to fetch lyrics right now.";
+  }
+  if (karaoke_overlay_) {
+    karaoke_overlay_->show_status(message);
+  }
+  if (!panel_open) {
+    return;
   }
   lyrics_window_->show_unavailable(doc.artist, doc.title, message);
 }
@@ -2161,6 +2275,13 @@ void MainWindow::on_toggle_lyrics() {
         current_lyrics_ = {};
         lyrics_sources_.clear();
         set_lyrics_button_available(false);
+        if (karaoke_overlay_) {
+          if (const auto* song = queue_.current()) {
+            karaoke_overlay_->show_loading(song->artist, song->title);
+          } else {
+            karaoke_overlay_->show_status("Lyrics loading…");
+          }
+        }
         set_status("Lyrics deleted — will fetch again", 4);
         // Defer teardown — we're inside the panel's button handler.
         g_idle_add(
@@ -2213,6 +2334,11 @@ void MainWindow::on_toggle_lyrics() {
             util::log_warn("lyrics", "timing offset save failed id=" +
                                          current_lyrics_.song_id);
           }
+          if (karaoke_overlay_) {
+            karaoke_overlay_->set_document(current_lyrics_);
+            karaoke_overlay_->set_position_ns(player_.position_ns(),
+                                             player_.output_latency_ns());
+          }
         }
       });
   adjust_window_for_lyrics_drawer(true);
@@ -2253,6 +2379,15 @@ void MainWindow::install_shortcuts() {
       }),
       this);
   gtk_widget_add_controller(GTK_WIDGET(window_), GTK_EVENT_CONTROLLER(keys));
+
+  auto* motion = gtk_event_controller_motion_new();
+  g_signal_connect(
+      motion, "motion",
+      G_CALLBACK(+[](GtkEventControllerMotion*, double, double, gpointer self) {
+        static_cast<MainWindow*>(self)->reveal_karaoke_cursor();
+      }),
+      this);
+  gtk_widget_add_controller(GTK_WIDGET(window_), GTK_EVENT_CONTROLLER(motion));
 }
 
 bool MainWindow::on_key_pressed(guint keyval, GdkModifierType state) {
@@ -2267,7 +2402,174 @@ bool MainWindow::on_key_pressed(guint keyval, GdkModifierType state) {
     beat_stage_->advance_effect();
     return true;
   }
+  if (mods == 0 && keyval == GDK_KEY_F11) {
+    on_toggle_karaoke_fullscreen();
+    return true;
+  }
+  if (mods == 0 && keyval == GDK_KEY_Escape && karaoke_fullscreen_) {
+    leave_karaoke_fullscreen();
+    return true;
+  }
   return false;
+}
+
+bool MainWindow::beat_stage_should_run() const {
+  return ui_alive_ && player_.state() == audio::State::Playing &&
+         (karaoke_fullscreen_ ||
+          (!minimal_player_ && current_nav_ == NavPage::Home));
+}
+
+void MainWindow::on_toggle_karaoke_fullscreen() {
+  if (karaoke_fullscreen_) {
+    leave_karaoke_fullscreen();
+  } else {
+    enter_karaoke_fullscreen();
+  }
+}
+
+void MainWindow::enter_karaoke_fullscreen() {
+  if (!ui_alive_ || karaoke_fullscreen_ || leaving_karaoke_) {
+    return;
+  }
+  if (!beat_stage_ || !GTK_IS_WIDGET(beat_stage_->widget()) || !browse_stack_ ||
+      !GTK_IS_OVERLAY(karaoke_layer_) || !content_stack_ ||
+      !GTK_IS_WINDOW(window_)) {
+    return;
+  }
+
+  auto* placeholder = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_hexpand(placeholder, TRUE);
+  gtk_widget_set_vexpand(placeholder, TRUE);
+
+  gtk_widget_add_css_class(beat_stage_->widget(), "beat-stage-fill");
+  // Drop the click-to-lock tooltip before the stage covers the screen.
+  // Does not change effect_locked_.
+  beat_stage_->set_presentation(true);
+  reparent_to_overlay(beat_stage_->widget(), GTK_OVERLAY(karaoke_layer_));
+  // Lyrics sit on the stage overlay, above the Cairo or GL child.
+  beat_stage_->set_foreground(karaoke_overlay_->widget());
+  if (!gtk_stack_get_child_by_name(browse_stack_, "home")) {
+    gtk_stack_add_named(browse_stack_, placeholder, "home");
+  } else {
+    g_object_ref_sink(placeholder);
+    g_object_unref(placeholder);
+  }
+
+  lyrics_drawer_hidden_for_karaoke_ =
+      lyrics_slot_ && gtk_widget_get_visible(lyrics_slot_);
+  if (lyrics_slot_) {
+    gtk_widget_set_visible(lyrics_slot_, FALSE);
+  }
+
+  gtk_stack_set_visible_child_name(content_stack_, "karaoke");
+  if (toolbar_view_) {
+    adw_toolbar_view_set_reveal_top_bars(toolbar_view_, FALSE);
+    adw_toolbar_view_set_extend_content_to_top_edge(toolbar_view_, TRUE);
+    adw_toolbar_view_set_extend_content_to_bottom_edge(toolbar_view_, TRUE);
+  }
+
+  karaoke_fullscreen_ = true;
+  gtk_window_fullscreen(GTK_WINDOW(window_));
+  if (karaoke_overlay_ && current_lyrics_.has_displayable() &&
+      current_lyrics_.song_id == current_song_id_) {
+    karaoke_overlay_->set_document(current_lyrics_);
+    karaoke_overlay_->set_position_ns(player_.position_ns(),
+                                     player_.output_latency_ns());
+  }
+  sync_beat_stage_active();
+  reveal_karaoke_cursor();
+  util::log_info("ui", std::string{"karaoke fullscreen on renderer="} +
+                           (beat_stage_->use_opengl() ? "opengl" : "cairo") +
+                           " effect_lock=" +
+                           (beat_stage_->effect_locked() ? "true" : "false"));
+}
+
+void MainWindow::leave_karaoke_fullscreen() {
+  if (!karaoke_fullscreen_ || leaving_karaoke_) {
+    return;
+  }
+  leaving_karaoke_ = true;
+  karaoke_fullscreen_ = false;
+
+  if (GTK_IS_WINDOW(window_) &&
+      gtk_window_is_fullscreen(GTK_WINDOW(window_))) {
+    gtk_window_unfullscreen(GTK_WINDOW(window_));
+  }
+
+  cancel_karaoke_cursor_hide();
+  if (beat_stage_) {
+    beat_stage_->set_foreground(nullptr);
+  }
+
+  if (beat_stage_ && GTK_IS_WIDGET(beat_stage_->widget()) && browse_stack_) {
+    gtk_widget_remove_css_class(beat_stage_->widget(), "beat-stage-fill");
+    reparent_to_stack(beat_stage_->widget(), browse_stack_, "home");
+    if (current_nav_ == NavPage::Home) {
+      gtk_stack_set_visible_child_name(browse_stack_, "home");
+    }
+  }
+
+  if (content_stack_) {
+    gtk_stack_set_visible_child_name(content_stack_, "player");
+  }
+  if (toolbar_view_) {
+    adw_toolbar_view_set_reveal_top_bars(toolbar_view_, TRUE);
+    adw_toolbar_view_set_extend_content_to_top_edge(toolbar_view_, FALSE);
+    adw_toolbar_view_set_extend_content_to_bottom_edge(toolbar_view_, FALSE);
+  }
+  if (lyrics_drawer_hidden_for_karaoke_ && GTK_IS_WIDGET(lyrics_slot_) &&
+      lyrics_window_ && lyrics_window_->is_open()) {
+    gtk_widget_set_visible(lyrics_slot_, TRUE);
+  }
+  lyrics_drawer_hidden_for_karaoke_ = false;
+
+  if (beat_stage_) {
+    beat_stage_->set_presentation(false);
+  }
+  leaving_karaoke_ = false;
+  if (ui_alive_) {
+    sync_beat_stage_active();
+  }
+  util::log_info("ui", "karaoke fullscreen off");
+}
+
+void MainWindow::reveal_karaoke_cursor() {
+  if (!karaoke_fullscreen_ || !ui_alive_ || !GTK_IS_WIDGET(window_)) {
+    return;
+  }
+  if (karaoke_cursor_hidden_) {
+    gtk_widget_set_cursor(GTK_WIDGET(window_), nullptr);
+    karaoke_cursor_hidden_ = false;
+  }
+  if (karaoke_cursor_hide_id_) {
+    g_source_remove(karaoke_cursor_hide_id_);
+    karaoke_cursor_hide_id_ = 0;
+  }
+  constexpr guint kIdleSec = 3;
+  karaoke_cursor_hide_id_ = g_timeout_add_seconds(
+      kIdleSec, +[](gpointer self) -> gboolean {
+        auto* w = static_cast<MainWindow*>(self);
+        w->karaoke_cursor_hide_id_ = 0;
+        if (!w->ui_alive_ || !w->karaoke_fullscreen_ ||
+            !GTK_IS_WIDGET(w->window_)) {
+          return G_SOURCE_REMOVE;
+        }
+        gtk_widget_set_cursor_from_name(GTK_WIDGET(w->window_), "none");
+        w->karaoke_cursor_hidden_ = true;
+        return G_SOURCE_REMOVE;
+      },
+      this);
+}
+
+void MainWindow::cancel_karaoke_cursor_hide() {
+  if (karaoke_cursor_hide_id_) {
+    g_source_remove(karaoke_cursor_hide_id_);
+    karaoke_cursor_hide_id_ = 0;
+  }
+  karaoke_cursor_hidden_ = false;
+  if (GTK_IS_WIDGET(window_)) {
+    gtk_widget_set_cursor(GTK_WIDGET(window_), nullptr);
+  }
 }
 
 void MainWindow::ensure_beat_stage_timer() {
@@ -2295,9 +2597,7 @@ void MainWindow::sync_beat_stage_active() {
   if (!beat_stage_) {
     return;
   }
-  const bool should_run =
-      ui_alive_ && !minimal_player_ && current_nav_ == NavPage::Home &&
-      player_.state() == audio::State::Playing;
+  const bool should_run = beat_stage_should_run();
   beat_stage_->set_active(should_run);
   if (should_run) {
     ensure_beat_stage_timer();
@@ -2310,8 +2610,7 @@ bool MainWindow::on_beat_stage_tick() {
     return false;
   }
 
-  const bool should_run = !minimal_player_ && current_nav_ == NavPage::Home &&
-                          player_.state() == audio::State::Playing;
+  const bool should_run = beat_stage_should_run();
   if (should_run) {
     audio::BeatLevels levels;
     if (player_.pull_beat_levels(levels)) {
@@ -2413,15 +2712,26 @@ void MainWindow::set_minimal_player(bool minimal) {
     constexpr int kMiniPad = 12;
     constexpr int kMiniWidth = 520;
     constexpr int kHeaderAllowance = 48;
+    // The controls row is wider than 520 once the karaoke button is present.
+    // Measuring or sizing below that minimum makes GTK build a clip region
+    // for a widget that does not fit, and the next paint aborts in pixman
+    // (malloc tcache corruption).
+    int mini_width = kMiniWidth;
+    int bar_min_w = 0;
     int content_h = 0;
     if (player_bar_) {
-      gtk_widget_measure(player_bar_, GTK_ORIENTATION_VERTICAL, kMiniWidth,
+      gtk_widget_measure(player_bar_, GTK_ORIENTATION_HORIZONTAL, -1,
+                         &bar_min_w, nullptr, nullptr, nullptr);
+      mini_width = std::max(kMiniWidth, bar_min_w);
+      gtk_widget_measure(player_bar_, GTK_ORIENTATION_VERTICAL, mini_width,
                          &content_h, nullptr, nullptr, nullptr);
     }
+    util::log_info("ui", "minimal window width=" + std::to_string(mini_width) +
+                             " bar_min=" + std::to_string(bar_min_w));
     // Title bar + player content + matching top/bottom pad.
     const int mini_height =
         std::max(180, kHeaderAllowance + content_h + (kMiniPad * 2));
-    gtk_window_set_default_size(GTK_WINDOW(window_), kMiniWidth, mini_height);
+    gtk_window_set_default_size(GTK_WINDOW(window_), mini_width, mini_height);
   } else if (changed) {
     gtk_window_set_default_size(GTK_WINDOW(window_), normal_window_width_,
                                 normal_window_height_);

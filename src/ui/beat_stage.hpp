@@ -32,6 +32,12 @@ class BeatStage {
   bool set_use_opengl(bool enabled);
   bool use_opengl() const { return use_opengl_; }
   bool effect_locked() const { return effect_locked_; }
+  // Fullscreen karaoke: no lock tooltip or click-to-toggle. A lock set
+  // beforehand stays set.
+  void set_presentation(bool enabled);
+  // Widget drawn above the stage (fullscreen lyrics). nullptr detaches it.
+  // The caller keeps the widget alive.
+  void set_foreground(GtkWidget* widget);
   // Skip to the next animation (unlocks if pinned). Used by Ctrl+Shift+A.
   void advance_effect();
   // Drive title/artist/album text FX from the now-playing track.
@@ -160,6 +166,7 @@ class BeatStage {
   void on_stage_clicked();
   void set_effect_locked(bool locked);
   void update_lock_ui();
+  void apply_stage_cursor();
 
   void draw_backdrop(cairo_t* cr, int width, int height);
   void draw_fireworks(cairo_t* cr);
@@ -227,10 +234,12 @@ class BeatStage {
   GtkWidget* root_ = nullptr;           // GtkOverlay (public widget)
   GtkWidget* stage_stack_ = nullptr;    // GtkStack: cairo | gl
   GtkWidget* lock_icon_ = nullptr;      // Tiny lock overlaid bottom-right
+  GtkWidget* foreground_ = nullptr;     // Optional overlay (karaoke lyrics)
   GtkDrawingArea* area_ = nullptr;      // Cairo path
   GtkGLArea* gl_area_ = nullptr;        // OpenGL path (created on demand)
   bool use_opengl_ = false;
   bool effect_locked_ = false;          // Click-to-pin current effect
+  bool presentation_ = false;           // Fullscreen: no hover hint or click toggle
   bool gl_ready_ = false;
   bool gl_failed_ = false;
   bool gl_logged_first_frame_ = false;

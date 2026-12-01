@@ -63,6 +63,7 @@ add_executable(radio-player
   src/ui/cover_loader.cpp
   src/ui/eq_dialog.cpp
   src/ui/lyrics_window.cpp
+  src/ui/karaoke_overlay.cpp
   src/ui/beat_stage.cpp
   src/ui/main_window.cpp
 )

@@ -10,6 +10,7 @@
 #include "subsonic/library_poller.hpp"
 #include "subsonic/models.hpp"
 #include "ui/beat_stage.hpp"
+#include "ui/karaoke_overlay.hpp"
 #include "ui/lyrics_window.hpp"
 
 #include <memory>
@@ -75,6 +76,12 @@ class MainWindow {
   void on_set_rating(int rating);
   void on_open_eq();
   void on_toggle_lyrics();
+  void on_toggle_karaoke_fullscreen();
+  void enter_karaoke_fullscreen();
+  void leave_karaoke_fullscreen();
+  void reveal_karaoke_cursor();
+  void cancel_karaoke_cursor_hide();
+  bool beat_stage_should_run() const;
   void on_lyrics_ready(const lyrics::LyricsDocument& doc,
                        const std::vector<lyrics::LyricsSourceOption>& sources);
   void set_lyrics_button_available(bool available);
@@ -127,6 +134,7 @@ class MainWindow {
   GtkWidget* player_bar_ = nullptr;
 
   GtkStack* browse_stack_ = nullptr;
+  GtkStack* content_stack_ = nullptr;
   GtkStack* main_stack_ = nullptr;
   GtkListBox* artist_list_ = nullptr;
   GtkListBox* content_list_ = nullptr;
@@ -153,6 +161,7 @@ class MainWindow {
   GtkWidget* volume_box_ = nullptr;
   GtkButton* eq_button_ = nullptr;
   GtkButton* lyrics_button_ = nullptr;
+  GtkButton* karaoke_button_ = nullptr;
   GtkToggleButton* minimal_button_ = nullptr;
   std::vector<GtkToggleButton*> rating_buttons_;
 
@@ -162,6 +171,8 @@ class MainWindow {
   queue::PlayQueue queue_;
   lyrics::LyricsService lyrics_service_;
   std::unique_ptr<LyricsWindow> lyrics_window_;
+  std::unique_ptr<KaraokeOverlay> karaoke_overlay_;
+  GtkWidget* karaoke_layer_ = nullptr;
   lyrics::LyricsDocument current_lyrics_;
   std::vector<lyrics::LyricsSourceOption> lyrics_sources_;
   bool lyrics_available_ = false;
@@ -189,6 +200,11 @@ class MainWindow {
   bool updating_annotation_ui_ = false;  // ignore toggle signals we caused ourselves
   bool updating_minimal_ui_ = false;     // ignore toggle signals we caused ourselves
   bool minimal_player_ = false;
+  bool karaoke_fullscreen_ = false;
+  bool leaving_karaoke_ = false;
+  bool lyrics_drawer_hidden_for_karaoke_ = false;
+  bool karaoke_cursor_hidden_ = false;
+  unsigned karaoke_cursor_hide_id_ = 0;
   NavPage current_nav_ = NavPage::Home;
   int normal_window_width_ = 1100;
   int normal_window_height_ = 720;
