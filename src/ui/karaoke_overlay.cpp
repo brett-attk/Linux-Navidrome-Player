@@ -55,9 +55,9 @@ const char* distance_class(int distance, bool active) {
 KaraokeOverlay::KaraokeOverlay() { build(); }
 
 KaraokeOverlay::~KaraokeOverlay() {
-  if (scroll_idle_ != 0 && GTK_IS_WIDGET(root_)) {
-    gtk_widget_remove_tick_callback(root_, scroll_idle_);
-    scroll_idle_ = 0;
+  if (follow_tick_ != 0 && GTK_IS_WIDGET(root_)) {
+    gtk_widget_remove_tick_callback(root_, follow_tick_);
+    follow_tick_ = 0;
   }
   if (scroll_tick_ != 0 && GTK_IS_WIDGET(root_)) {
     gtk_widget_remove_tick_callback(root_, scroll_tick_);
@@ -138,7 +138,10 @@ void KaraokeOverlay::build() {
   gtk_box_append(GTK_BOX(root_), GTK_WIDGET(status_label_));
 
   scroll_ = GTK_SCROLLED_WINDOW(gtk_scrolled_window_new());
-  gtk_scrolled_window_set_policy(scroll_, GTK_POLICY_NEVER, GTK_POLICY_NEVER);
+  // Vertical EXTERNAL keeps the viewport at the allocated height and still
+  // scrolls. NEVER sizes the window to the whole lyric column, the fullscreen
+  // surface clips it, and the adjustment refuses to move.
+  gtk_scrolled_window_set_policy(scroll_, GTK_POLICY_NEVER, GTK_POLICY_EXTERNAL);
   gtk_scrolled_window_set_kinetic_scrolling(scroll_, FALSE);
   gtk_scrolled_window_set_overlay_scrolling(scroll_, FALSE);
   gtk_widget_set_hexpand(GTK_WIDGET(scroll_), TRUE);
@@ -163,6 +166,12 @@ void KaraokeOverlay::build() {
                      static_cast<KaraokeOverlay*>(self)->queue_scroll();
                    }),
                    this);
+  follow_tick_ = gtk_widget_add_tick_callback(
+      root_,
+      +[](GtkWidget*, GdkFrameClock*, gpointer self) -> gboolean {
+        return static_cast<KaraokeOverlay*>(self)->on_follow_tick();
+      },
+      this, nullptr);
 
   g_object_ref_sink(root_);
   set_can_target_false(root_);
@@ -208,15 +217,9 @@ void KaraokeOverlay::append_line(const std::string& text) {
 }
 
 void KaraokeOverlay::show_status(const std::string& message) {
-  if (GTK_IS_WIDGET(root_)) {
-    if (scroll_idle_ != 0) {
-      gtk_widget_remove_tick_callback(root_, scroll_idle_);
-      scroll_idle_ = 0;
-    }
-    if (scroll_tick_ != 0) {
-      gtk_widget_remove_tick_callback(root_, scroll_tick_);
-      scroll_tick_ = 0;
-    }
+  if (GTK_IS_WIDGET(root_) && scroll_tick_ != 0) {
+    gtk_widget_remove_tick_callback(root_, scroll_tick_);
+    scroll_tick_ = 0;
   }
   set_mode(Mode::Status);
   active_index_ = -1;
@@ -313,24 +316,43 @@ void KaraokeOverlay::restyle() {
 }
 
 void KaraokeOverlay::queue_scroll() {
-  if (scroll_idle_ != 0 || mode_ == Mode::Status || !GTK_IS_WIDGET(root_)) {
-    return;
+  band_dirty_ = true;
+  // The active row's font size changes layout on the frames after restyle.
+  band_rechecks_ = 3;
+}
+
+bool KaraokeOverlay::ensure_band_padding(int height) {
+  if (!GTK_IS_WIDGET(lines_box_) || !GTK_IS_WIDGET(scroll_) || height <= 1) {
+    return false;
   }
-  // After layout, so row bounds exist. The id is a tick callback, not a GSource.
-  scroll_idle_ = gtk_widget_add_tick_callback(
-      root_,
-      +[](GtkWidget*, GdkFrameClock*, gpointer self) -> gboolean {
-        auto* overlay = static_cast<KaraokeOverlay*>(self);
-        overlay->scroll_idle_ = 0;
-        overlay->scroll_to_active();
-        return G_SOURCE_REMOVE;
-      },
-      this, nullptr);
+  // The first line can rest at 25% of the screen and the last line at 75%.
+  // The scroll widget's own margins sit outside that content.
+  const int scroll_top = gtk_widget_get_margin_top(GTK_WIDGET(scroll_));
+  const int scroll_bottom = gtk_widget_get_margin_bottom(GTK_WIDGET(scroll_));
+  const int quarter = static_cast<int>(height * 0.25);
+  const int pad_top = std::max(0, quarter - scroll_top);
+  const int pad_bottom = std::max(0, quarter - scroll_bottom);
+  if (gtk_widget_get_margin_top(lines_box_) == pad_top &&
+      gtk_widget_get_margin_bottom(lines_box_) == pad_bottom) {
+    return false;
+  }
+  gtk_widget_set_margin_top(lines_box_, pad_top);
+  gtk_widget_set_margin_bottom(lines_box_, pad_bottom);
+  return true;
 }
 
 void KaraokeOverlay::scroll_to_active() {
-  if (!GTK_IS_SCROLLED_WINDOW(scroll_) || line_labels_.empty() ||
-      !gtk_widget_get_mapped(GTK_WIDGET(scroll_))) {
+  if (mode_ == Mode::Status || !GTK_IS_SCROLLED_WINDOW(scroll_) ||
+      line_labels_.empty() || !gtk_widget_get_mapped(GTK_WIDGET(scroll_))) {
+    return;
+  }
+  const int height = gtk_widget_get_height(root_);
+  if (height <= 1) {
+    band_dirty_ = true;
+    return;
+  }
+  if (ensure_band_padding(height)) {
+    band_dirty_ = true;
     return;
   }
   int focus = 0;
@@ -340,17 +362,44 @@ void KaraokeOverlay::scroll_to_active() {
   }
   auto* label = line_labels_[static_cast<std::size_t>(focus)];
   graphene_rect_t bounds{};
-  if (!GTK_IS_WIDGET(label) || !GTK_IS_WIDGET(lines_box_) ||
-      !gtk_widget_compute_bounds(GTK_WIDGET(label), lines_box_, &bounds)) {
+  if (!GTK_IS_WIDGET(label) ||
+      !gtk_widget_compute_bounds(GTK_WIDGET(label), root_, &bounds) ||
+      bounds.size.height < 1.0f) {
+    band_dirty_ = true;
     return;
   }
   GtkAdjustment* adj = gtk_scrolled_window_get_vadjustment(scroll_);
-  if (adj == nullptr) {
+  if (adj == nullptr || gtk_adjustment_get_page_size(adj) < 1.0) {
+    band_dirty_ = true;
     return;
   }
-  const double page = gtk_adjustment_get_page_size(adj);
-  const double center = bounds.origin.y + bounds.size.height * 0.5;
-  animate_scroll_to(center - page * 0.5);
+  const double safe_top = height * 0.25;
+  const double safe_bottom = height * 0.75;
+  const double row_top = bounds.origin.y;
+  const double row_bottom = bounds.origin.y + bounds.size.height;
+  double delta = 0;
+  if ((row_bottom - row_top) > (safe_bottom - safe_top)) {
+    delta = ((row_top + row_bottom) * 0.5) - ((safe_top + safe_bottom) * 0.5);
+  } else if (row_top < safe_top) {
+    delta = row_top - safe_top;
+  } else if (row_bottom > safe_bottom) {
+    delta = row_bottom - safe_bottom;
+  }
+  animate_scroll_to(gtk_adjustment_get_value(adj) + delta);
+}
+
+gboolean KaraokeOverlay::on_follow_tick() {
+  const int height = GTK_IS_WIDGET(root_) ? gtk_widget_get_height(root_) : 0;
+  if (!band_dirty_ && band_rechecks_ <= 0 && height == band_height_) {
+    return G_SOURCE_CONTINUE;
+  }
+  if (band_rechecks_ > 0) {
+    --band_rechecks_;
+  }
+  band_height_ = height;
+  band_dirty_ = false;
+  scroll_to_active();
+  return G_SOURCE_CONTINUE;
 }
 
 void KaraokeOverlay::animate_scroll_to(double target) {
@@ -400,6 +449,8 @@ gboolean KaraokeOverlay::on_scroll_tick(GdkFrameClock* clock) {
   if (t >= 1.0) {
     gtk_adjustment_set_value(adj, scroll_to_);
     scroll_tick_ = 0;
+    // Layout may still settle after the font-size change. Look once more.
+    band_dirty_ = true;
     return G_SOURCE_REMOVE;
   }
   t = std::clamp(t, 0.0, 1.0);

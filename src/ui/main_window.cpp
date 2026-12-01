@@ -2491,6 +2491,21 @@ void MainWindow::leave_karaoke_fullscreen() {
   leaving_karaoke_ = true;
   karaoke_fullscreen_ = false;
 
+  // Closing the window drops fullscreen, which calls back in here. The stacks
+  // and toolbar are already finalized, so restoring the layout only logs
+  // criticals. Drop the karaoke state and let disposal finish.
+  if (GTK_IS_WIDGET(window_) &&
+      gtk_widget_in_destruction(GTK_WIDGET(window_))) {
+    if (karaoke_cursor_hide_id_) {
+      g_source_remove(karaoke_cursor_hide_id_);
+      karaoke_cursor_hide_id_ = 0;
+    }
+    karaoke_cursor_hidden_ = false;
+    leaving_karaoke_ = false;
+    util::log_info("ui", "karaoke fullscreen off during destroy");
+    return;
+  }
+
   if (GTK_IS_WINDOW(window_) &&
       gtk_window_is_fullscreen(GTK_WINDOW(window_))) {
     gtk_window_unfullscreen(GTK_WINDOW(window_));

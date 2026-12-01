@@ -130,6 +130,8 @@ class BeatStage {
   void clear_transient();
   void reshuffle_effect_deck();
   void pick_next_effect();
+  bool effect_uses_text(Effect effect) const;
+  void restore_parked_text_effect();
   void color_from_hue(float hue, float sat, float val, float& r, float& g,
                       float& b) const;
   void current_palette(float& r, float& g, float& b, float& r2, float& g2,
@@ -240,6 +242,10 @@ class BeatStage {
   bool use_opengl_ = false;
   bool effect_locked_ = false;          // Click-to-pin current effect
   bool presentation_ = false;           // Fullscreen: no hover hint or click toggle
+  // A text animation pinned before fullscreen is hidden while lyrics are up,
+  // then restored with the pin when presentation ends.
+  bool parked_text_lock_ = false;
+  Effect parked_text_effect_ = Effect::TitleWave;
   bool gl_ready_ = false;
   bool gl_failed_ = false;
   bool gl_logged_first_frame_ = false;

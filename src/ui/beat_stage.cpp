@@ -468,23 +468,57 @@ void BeatStage::update_effect_alpha() {
   effect_alpha_ = std::clamp(a, 0.0f, 1.0f);
 }
 
+bool BeatStage::effect_uses_text(Effect effect) const {
+  switch (effect) {
+    case Effect::TitleWave:
+    case Effect::NameHalo:
+    case Effect::CreditFly:
+    case Effect::EchoStack:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void BeatStage::restore_parked_text_effect() {
+  effect_ = parked_text_effect_;
+  parked_text_lock_ = false;
+  effect_locked_ = true;
+  effect_alpha_ = 1.0f;
+  if (effect_timer_ < 1.0f) {
+    effect_timer_ = effect_duration_ > 1.0f ? effect_duration_ : 22.0f;
+  }
+  clear_transient();
+  invalidate_text_texture();
+  if (effect_ == Effect::CreditFly) {
+    seed_starfield(use_opengl_ ? 220 : 140);
+  }
+  util::log_info("beat", std::string{"restore pinned text effect="} +
+                             effect_name(effect_));
+}
+
 void BeatStage::pick_next_effect() {
   if (effect_deck_pos_ >= effect_deck_.size()) {
     reshuffle_effect_deck();
   }
-  // Skip track-text FX when nothing is playing / no metadata yet.
-  for (int tries = 0; tries < static_cast<int>(Effect::Count); ++tries) {
+  // Skip track-text FX when nothing is playing, and always during fullscreen
+  // karaoke so title/artist/album lettering does not cover the lyrics.
+  for (int tries = 0; tries < static_cast<int>(Effect::Count) * 2; ++tries) {
     if (effect_deck_pos_ >= effect_deck_.size()) {
       reshuffle_effect_deck();
     }
     effect_ = effect_deck_[effect_deck_pos_++];
-    const bool needs_text = effect_ == Effect::TitleWave ||
-                            effect_ == Effect::NameHalo ||
-                            effect_ == Effect::CreditFly ||
-                            effect_ == Effect::EchoStack;
-    if (!needs_text || has_track_text()) {
-      break;
+    if (presentation_ && effect_uses_text(effect_)) {
+      continue;
     }
+    if (effect_uses_text(effect_) && !has_track_text()) {
+      continue;
+    }
+    break;
+  }
+  if ((presentation_ && effect_uses_text(effect_)) ||
+      (effect_uses_text(effect_) && !has_track_text())) {
+    effect_ = Effect::Fireworks;
   }
   // Base 19–28s (+10s vs previous 9–18), with fade in/out inside that window.
   effect_duration_ =
@@ -495,8 +529,7 @@ void BeatStage::pick_next_effect() {
   // Palette shift while the outgoing FX is fully faded (alpha ~0).
   hue_ = std::fmod(
       hue_ + std::uniform_real_distribution<float>(0.12f, 0.37f)(rng_), 1.0f);
-  if (effect_ == Effect::TitleWave || effect_ == Effect::NameHalo ||
-      effect_ == Effect::CreditFly || effect_ == Effect::EchoStack) {
+  if (effect_uses_text(effect_)) {
     invalidate_text_texture();
   }
 
@@ -1767,7 +1800,7 @@ void BeatStage::draw_lattice(cairo_t* cr, int width, int height) {
 void BeatStage::draw_track_text_cairo(cairo_t* cr, float cx, float cy,
                                       float scale, float alpha, bool with_artist,
                                       bool with_album) const {
-  if (!has_track_text() || alpha <= 0.001f) {
+  if (presentation_ || !has_track_text() || alpha <= 0.001f) {
     return;
   }
   float r = 1;
@@ -1909,6 +1942,9 @@ void BeatStage::draw_echo_stack(cairo_t* cr, int width, int height) {
 }
 
 void BeatStage::draw_idle(cairo_t* cr, int width, int height) {
+  if (presentation_) {
+    return;
+  }
   cairo_set_source_rgba(cr, 0.75, 0.8, 0.9, 0.45);
   cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
                          CAIRO_FONT_WEIGHT_NORMAL);
@@ -2500,13 +2536,35 @@ void BeatStage::set_foreground(GtkWidget* widget) {
 }
 
 void BeatStage::set_presentation(bool enabled) {
-  presentation_ = enabled;
+  if (enabled == presentation_) {
+    update_lock_ui();
+    apply_stage_cursor();
+    return;
+  }
+  if (enabled) {
+    presentation_ = true;
+    if (effect_uses_text(effect_)) {
+      if (effect_locked_) {
+        parked_text_effect_ = effect_;
+        parked_text_lock_ = true;
+        effect_locked_ = false;
+      }
+      pick_next_effect();
+    }
+  } else {
+    presentation_ = false;
+    if (parked_text_lock_) {
+      restore_parked_text_effect();
+    }
+  }
   util::log_info("beat",
                  std::string{"presentation="} + (enabled ? "true" : "false") +
                      " effect_lock=" + (effect_locked_ ? "true" : "false") +
-                     " effect=" + effect_name(effect_));
+                     " effect=" + effect_name(effect_) +
+                     " parked_text=" + (parked_text_lock_ ? "true" : "false"));
   update_lock_ui();
   apply_stage_cursor();
+  queue_redraw();
 }
 
 void BeatStage::apply_stage_cursor() {
@@ -2531,6 +2589,9 @@ void BeatStage::advance_effect() {
   if (effect_locked_) {
     set_effect_locked(false);
   }
+  // Skipping chooses a new animation, so a text pin parked for fullscreen
+  // is no longer the one to restore.
+  parked_text_lock_ = false;
   pick_next_effect();
   util::log_info("beat",
                  std::string{"effect_advance effect="} + effect_name(effect_));
@@ -2751,7 +2812,7 @@ void BeatStage::gl_flush_text(int width, int height) {
 }
 
 void BeatStage::gl_draw_track_text_fx(int width, int height) {
-  if (!has_track_text()) {
+  if (presentation_ || !has_track_text()) {
     return;
   }
   ensure_gl_text_resources();
