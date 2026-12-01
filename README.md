@@ -126,6 +126,9 @@ cmake --build build -j"$(nproc)"
 
 ```bash
 ./build/radio-player
+
+# Optional: richer OpenGL Home beat visuals (falls back to Cairo if GL fails)
+./build/radio-player --opengl-home-fx
 ```
 
 To install it into your user app menu (Activities / launcher) with the retro radio icon, see [§7 Install so it appears with your other apps](#7-install-so-it-appears-with-your-other-apps).
@@ -283,7 +286,7 @@ gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || tr
 - **Equalizer** (10 bands) with genre presets; turn it off for normal/flat sound
 - Optional **local network discovery** to find a Navidrome server without typing its address
 - **Minimal player** mode: hide the browse panes and shrink to a compact, draggable player window (toggle in the player bar; preference is remembered)
-- **Beat stage** on Home while a song is playing: random on-beat visuals (fireworks, neon bars, color snow, starfield, and more) with shifting colors. Analysis runs on a leaky side-chain so **playback stays primary** if visuals fall behind
+- **Beat stage** on Home while a song is playing: random on-beat visuals (fireworks, neon bars, color snow, starfield, and more) with shifting colors. Click to lock/unlock the current animation; **Ctrl+Shift+A** skips to the next one. Pass `--opengl-home-fx` for OpenGL rendering (additive glow plus perspective 3D on starfield/tunnel/orbits; falls back to Cairo if GL init fails). Analysis runs on a leaky side-chain so **playback stays primary** if visuals fall behind
 - **Background library sync**: Home rows and artists refresh periodically on a worker thread with its own network session (~45s after connect, then about every 3 minutes), so new server content appears without navigating away — and without interrupting playback
 
 ---

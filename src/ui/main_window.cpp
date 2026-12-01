@@ -93,7 +93,8 @@ void scroll_list_row_into_view(GtkListBox* list, GtkListBoxRow* row) {
 
 }  // namespace
 
-MainWindow::MainWindow(AdwApplication* app) : app_(app) {
+MainWindow::MainWindow(AdwApplication* app, bool opengl_home_fx)
+    : app_(app), opengl_home_fx_(opengl_home_fx) {
   config_ = ConfigStore::load();
   player_.set_volume(config_.volume);
   player_.set_eq(config_.eq);
@@ -348,6 +349,27 @@ void MainWindow::build_ui() {
   gtk_box_append(GTK_BOX(left), GTK_WIDGET(browse_stack_));
 
   beat_stage_ = std::make_unique<BeatStage>();
+  if (opengl_home_fx_) {
+    util::log_info("ui",
+                   "enabling OpenGL Home beat visuals (--opengl-home-fx) "
+                   "log_path=" +
+                       util::log_path());
+    if (beat_stage_->set_use_opengl(true)) {
+      util::log_info("ui",
+                     "OpenGL Home beat visuals enable requested ok; watch "
+                     "category=beat for realize/first-frame");
+    } else {
+      opengl_home_fx_ = false;
+      util::log_warn(
+          "ui",
+          "OpenGL Home beat visuals requested but unavailable; using Cairo. "
+          "See category=beat errors in " +
+              util::log_path());
+    }
+  } else {
+    util::log_info("ui", "Home beat visuals using Cairo (pass --opengl-home-fx "
+                         "for shaded GL pipeline)");
+  }
   gtk_stack_add_named(browse_stack_, beat_stage_->widget(), "home");
 
   auto* artist_scroll = gtk_scrolled_window_new();
@@ -649,6 +671,14 @@ void MainWindow::build_ui() {
       "  background-color: #080a14;"
       "  border-radius: 8px;"
       "  margin: 8px;"
+      "}"
+      ".beat-stage-viewport {"
+      "  border-radius: 8px;"
+      "  min-height: 120px;"
+      "}"
+      ".beat-stage-lock {"
+      "  color: rgba(230, 235, 245, 0.75);"
+      "  -gtk-icon-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);"
       "}");
   gtk_style_context_add_provider_for_display(
       gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
@@ -719,6 +749,7 @@ void MainWindow::build_ui() {
       this);
 
   set_nav(NavPage::Home);
+  install_shortcuts();
 
   session_save_id_ = g_timeout_add_seconds(
       5,
@@ -1860,6 +1891,9 @@ void MainWindow::on_next() {
     if (GTK_IS_LABEL(now_subtitle_)) {
       gtk_label_set_text(now_subtitle_, "");
     }
+    if (beat_stage_) {
+      beat_stage_->set_track_info({}, {}, {});
+    }
     sync_playing_annotation_controls();
     SessionStore::clear();
   }
@@ -2202,6 +2236,40 @@ void MainWindow::on_toggle_minimal_player() {
   ConfigStore::save(config_);
 }
 
+void MainWindow::install_shortcuts() {
+  if (!GTK_IS_WIDGET(window_)) {
+    return;
+  }
+  auto* keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(keys),
+                                             GTK_PHASE_CAPTURE);
+  g_signal_connect(
+      keys, "key-pressed",
+      G_CALLBACK(+[](GtkEventControllerKey*, guint keyval, guint /*keycode*/,
+                     GdkModifierType state, gpointer self) -> gboolean {
+        return static_cast<MainWindow*>(self)->on_key_pressed(keyval, state)
+                   ? TRUE
+                   : FALSE;
+      }),
+      this);
+  gtk_widget_add_controller(GTK_WIDGET(window_), GTK_EVENT_CONTROLLER(keys));
+}
+
+bool MainWindow::on_key_pressed(guint keyval, GdkModifierType state) {
+  if (!ui_alive_ || !beat_stage_) {
+    return false;
+  }
+  const GdkModifierType mods =
+      static_cast<GdkModifierType>(state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK |
+                                            GDK_ALT_MASK | GDK_SUPER_MASK));
+  if (mods == static_cast<GdkModifierType>(GDK_CONTROL_MASK | GDK_SHIFT_MASK) &&
+      (keyval == GDK_KEY_a || keyval == GDK_KEY_A)) {
+    beat_stage_->advance_effect();
+    return true;
+  }
+  return false;
+}
+
 void MainWindow::ensure_beat_stage_timer() {
   if (beat_stage_timer_id_ || !ui_alive_) {
     return;
@@ -2395,6 +2463,9 @@ void MainWindow::set_now_playing(const subsonic::Song& song) {
                        (song.artist + " — " + song.album).c_str());
   }
   load_cover(song.cover_art);
+  if (beat_stage_) {
+    beat_stage_->set_track_info(song.title, song.artist, song.album);
+  }
 }
 
 void MainWindow::load_cover(const std::string& cover_id) {

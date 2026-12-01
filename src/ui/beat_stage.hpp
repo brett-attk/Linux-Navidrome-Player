@@ -3,13 +3,19 @@
 #include <gtk/gtk.h>
 
 #include <array>
+#include <cstdint>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace radio::ui {
 
 // Home-sidebar beat playground: randomly cycles visual effects that punch to
 // the music and shift color while a song is playing.
+//
+// Cairo is the default renderer. When OpenGL is enabled (--opengl-home-fx), a
+// GtkGLArea path draws the same simulation with shaded backdrop, soft glow
+// sprites, and additive ribbon strokes.
 class BeatStage {
  public:
   BeatStage();
@@ -18,9 +24,18 @@ class BeatStage {
   BeatStage(const BeatStage&) = delete;
   BeatStage& operator=(const BeatStage&) = delete;
 
-  GtkWidget* widget() const { return GTK_WIDGET(area_); }
+  GtkWidget* widget() const { return root_; }
 
   void set_active(bool active);
+  // Switch renderer at runtime. If GL init fails, stays on Cairo and returns
+  // false.
+  bool set_use_opengl(bool enabled);
+  bool use_opengl() const { return use_opengl_; }
+  bool effect_locked() const { return effect_locked_; }
+  // Skip to the next animation (unlocks if pinned). Used by Ctrl+Shift+A.
+  void advance_effect();
+  // Drive title/artist/album text FX from the now-playing track.
+  void set_track_info(std::string title, std::string artist, std::string album);
   void on_levels(float bass, float overall);
   bool tick();
   void detach();
@@ -37,6 +52,15 @@ class BeatStage {
     Tunnel,
     ColorSnow,
     StarField,
+    Helix,
+    Kaleido,
+    Vortex,
+    Lattice,
+    // Track-aware FX (title / artist / album) — especially rich under OpenGL.
+    TitleWave,
+    NameHalo,
+    CreditFly,
+    EchoStack,
     Count,
   };
 
@@ -82,6 +106,20 @@ class BeatStage {
     float size = 1.5f;
   };
 
+  // Screen-space vertex. `u`/`v` are sprite disc coords (-1..1) or ribbon
+  // across/along coords; everything is drawn as textured triangles (no
+  // gl_PointCoord — unreliable on some GtkGLArea drivers).
+  struct GlVertex {
+    float x = 0;
+    float y = 0;
+    float u = 0;
+    float v = 0;
+    float r = 1;
+    float g = 1;
+    float b = 1;
+    float a = 1;
+  };
+
   void draw(cairo_t* cr, int width, int height);
   void clear_transient();
   void reshuffle_effect_deck();
@@ -90,6 +128,9 @@ class BeatStage {
                       float& b) const;
   void current_palette(float& r, float& g, float& b, float& r2, float& g2,
                        float& b2) const;
+  void queue_redraw();
+  int content_width() const;
+  int content_height() const;
 
   void on_beat_hit(int width, int height, float energy);
   void launch_rocket(int width, int height, float energy);
@@ -98,6 +139,8 @@ class BeatStage {
   void spawn_fountain(int width, int height, float energy);
   void spawn_rain(int width, int height, float energy);
   void spawn_snow(int width, int height, float energy, int count);
+  void spawn_helix_glitter(int width, int height, float energy);
+  void spawn_vortex_stream(int width, int height, float energy, int count);
   void seed_starfield(int count);
   void reset_star(Star& star, bool scatter_depth);
 
@@ -107,6 +150,16 @@ class BeatStage {
   void tick_snow(int width, int height);
   void tick_starfield(int width, int height);
   void tick_orbits(float energy);
+  void tick_vortex(int width, int height);
+  void tick_camera(float energy);
+  void update_effect_alpha();
+  // Scales continuous / ambient motion only (warp, drift, spin). Beat pulse,
+  // color, and hit intensity stay at full strength. Lower under OpenGL.
+  float ambient_motion_scale() const;
+  void bind_click_toggle(GtkWidget* target);
+  void on_stage_clicked();
+  void set_effect_locked(bool locked);
+  void update_lock_ui();
 
   void draw_backdrop(cairo_t* cr, int width, int height);
   void draw_fireworks(cairo_t* cr);
@@ -119,9 +172,102 @@ class BeatStage {
   void draw_tunnel(cairo_t* cr, int width, int height);
   void draw_color_snow(cairo_t* cr);
   void draw_starfield(cairo_t* cr, int width, int height);
+  void draw_helix(cairo_t* cr, int width, int height);
+  void draw_kaleido(cairo_t* cr, int width, int height);
+  void draw_vortex(cairo_t* cr, int width, int height);
+  void draw_lattice(cairo_t* cr, int width, int height);
+  void draw_title_wave(cairo_t* cr, int width, int height);
+  void draw_name_halo(cairo_t* cr, int width, int height);
+  void draw_credit_fly(cairo_t* cr, int width, int height);
+  void draw_echo_stack(cairo_t* cr, int width, int height);
   void draw_idle(cairo_t* cr, int width, int height);
+  void draw_track_text_cairo(cairo_t* cr, float cx, float cy, float scale,
+                             float alpha, bool with_artist,
+                             bool with_album) const;
+  bool has_track_text() const;
+  void invalidate_text_texture();
+  void ensure_gl_text_resources();
+  void rebuild_gl_text_texture();
+  void gl_emit_textured_quad(float x0, float y0, float x1, float y1, float u0,
+                             float v0, float u1, float v1, float r, float g,
+                             float b, float a);
+  void gl_flush_text(int width, int height);
+  void gl_draw_track_text_fx(int width, int height);
 
-  GtkDrawingArea* area_ = nullptr;
+  void ensure_gl_area();
+  void destroy_gl_resources();
+  bool on_gl_render();
+  void on_gl_realize();
+  void on_gl_unrealize();
+  void gl_draw_frame(int width, int height);
+  void gl_draw_shaded_backdrop(int width, int height);
+  void gl_emit_point(float x, float y, float z, float r, float g, float b,
+                     float a, float size);
+  void gl_emit_sprite_quad(float x, float y, float r, float g, float b, float a,
+                           float size, int mode);
+  void gl_emit_line(float x0, float y0, float z0, float x1, float y1, float z1,
+                    float r, float g, float b, float a, float width);
+  void gl_emit_ribbon(float x0, float y0, float x1, float y1, float r, float g,
+                      float b, float a, float half_width);
+  void gl_flush_batches(int width, int height);
+  // Project world coords through spin / tilt / zoom into screen pixels.
+  void project3(float x, float y, float z, float& sx, float& sy, int width,
+                int height) const;
+  void apply_camera_cairo(cairo_t* cr, int width, int height) const;
+  void fail_gl(const char* reason);
+  // Drain GL error queue; logs each error at warn with `where` context.
+  // Returns true if any error was present.
+  bool gl_log_errors(const char* where);
+  static const char* effect_name(Effect effect);
+  static const char* effect_label(Effect effect);
+  static unsigned compile_shader(unsigned type, const char* src,
+                                 const char* label);
+  static unsigned link_program(unsigned vs, unsigned fs, const char* label);
+
+  GtkWidget* root_ = nullptr;           // GtkOverlay (public widget)
+  GtkWidget* stage_stack_ = nullptr;    // GtkStack: cairo | gl
+  GtkWidget* lock_icon_ = nullptr;      // Tiny lock overlaid bottom-right
+  GtkDrawingArea* area_ = nullptr;      // Cairo path
+  GtkGLArea* gl_area_ = nullptr;        // OpenGL path (created on demand)
+  bool use_opengl_ = false;
+  bool effect_locked_ = false;          // Click-to-pin current effect
+  bool gl_ready_ = false;
+  bool gl_failed_ = false;
+  bool gl_logged_first_frame_ = false;
+  bool gl_logged_active_geometry_ = false;
+  bool gl_logged_zero_size_ = false;
+  unsigned gl_frames_ = 0;
+  unsigned gl_program_ = 0;     // soft sprites + ribbons
+  unsigned gl_bg_program_ = 0;  // fullscreen shaded wash
+  unsigned gl_text_program_ = 0;  // textured title/artist quads
+  unsigned gl_vao_ = 0;
+  unsigned gl_empty_vao_ = 0;   // attribute-less fullscreen draws
+  unsigned gl_vbo_ = 0;
+  unsigned gl_text_tex_ = 0;
+  int gl_text_tex_w_ = 0;
+  int gl_text_tex_h_ = 0;
+  bool text_texture_dirty_ = true;
+  int gl_u_resolution_ = -1;
+  int gl_u_mode_ = -1;
+  int gl_u_pulse_ = -1;
+  int gl_u_effect_alpha_ = -1;
+  int gl_bg_u_resolution_ = -1;
+  int gl_bg_u_time_ = -1;
+  int gl_bg_u_pulse_ = -1;
+  int gl_bg_u_hue_ = -1;
+  int gl_bg_u_spin_ = -1;
+  int gl_text_u_resolution_ = -1;
+  int gl_text_u_tex_ = -1;
+  int gl_text_u_pulse_ = -1;
+  int gl_text_u_effect_alpha_ = -1;
+  std::vector<GlVertex> gl_sprites_;  // mode 0 soft discs
+  std::vector<GlVertex> gl_ribbons_;  // mode 1 soft strokes
+  std::vector<GlVertex> gl_text_tris_;
+
+  std::string track_title_;
+  std::string track_artist_;
+  std::string track_album_;
+
   bool active_ = false;
   Effect effect_ = Effect::Fireworks;
   float bass_ = 0.0f;
@@ -130,9 +276,15 @@ class BeatStage {
   float bass_ema_ = 0.0f;  // kept in sync with onset helper state
   float hue_ = 0.72f;
   float effect_timer_ = 0.0f;
-  float effect_duration_ = 12.0f;
+  float effect_duration_ = 22.0f;
+  // 0..1 opacity for the active FX layer (fade in/out between effects).
+  float effect_alpha_ = 1.0f;
   float pulse_ = 0.0f;
   float time_ = 0.0f;
+  // Shared camera motion for zoom / spin (Cairo + GL).
+  float cam_zoom_ = 1.0f;
+  float cam_spin_ = 0.0f;
+  float cam_tilt_ = 0.0f;
   std::array<float, 16> bar_levels_{};
   std::array<Effect, static_cast<std::size_t>(Effect::Count)> effect_deck_{};
   std::size_t effect_deck_pos_ =

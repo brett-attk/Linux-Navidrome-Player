@@ -12,13 +12,19 @@ namespace {
 // Owns the single main window for the process lifetime.
 std::unique_ptr<radio::ui::MainWindow> g_window;
 
+// Filled by GApplication option parsing before activate.
+gboolean g_opengl_home_fx = FALSE;
+
 void on_activate(GApplication* app, gpointer) {
   radio::util::log_info("app", "activate");
   radio::register_app_icon_theme();
   // GApplication may emit "activate" more than once (e.g. re-launch); reuse window.
   if (!g_window) {
-    radio::util::log_info("app", "creating main window");
-    g_window = std::make_unique<radio::ui::MainWindow>(ADW_APPLICATION(app));
+    radio::util::log_info(
+        "app", std::string{"creating main window opengl_home_fx="} +
+                   (g_opengl_home_fx ? "true" : "false"));
+    g_window = std::make_unique<radio::ui::MainWindow>(ADW_APPLICATION(app),
+                                                       g_opengl_home_fx != FALSE);
   }
   g_window->present();
 }
@@ -30,13 +36,33 @@ int main(int argc, char** argv) {
   adw_init();
   g_set_prgname(radio::kAppIconName);
   g_set_application_name("Radio Player");
+  radio::util::log_info("app", "log_path=" + radio::util::log_path() +
+                                   " run_id=" + radio::util::log_run_id());
   radio::util::log_info("app", "purging expired cover cache");
   radio::cache::CoverCache::purge_expired();
   auto* app = adw_application_new(radio::kAppIconName,
                                   G_APPLICATION_DEFAULT_FLAGS);
+
+  const GOptionEntry entries[] = {
+      {"opengl-home-fx", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE,
+       &g_opengl_home_fx,
+       "Use OpenGL for Home beat visuals (richer additive FX; 3D starfield/"
+       "tunnel/orbits)",
+       nullptr},
+      {nullptr, 0, 0, G_OPTION_ARG_NONE, nullptr, nullptr, nullptr},
+  };
+  g_application_add_main_option_entries(G_APPLICATION(app), entries);
+
   g_signal_connect(app, "activate", G_CALLBACK(on_activate), nullptr);
   // Blocks here until the app quits; returns process exit code.
   const int status = g_application_run(G_APPLICATION(app), argc, argv);
+  if (g_opengl_home_fx) {
+    radio::util::log_info(
+        "app",
+        std::string{"opengl-home-fx was requested; inspect category=beat "
+                    "lines in "} +
+            radio::util::log_path());
+  }
   radio::util::log_info("app", "application_run finished status=" +
                                    std::to_string(status));
   g_window.reset();  // destroy C++ window before dropping the GApplication ref

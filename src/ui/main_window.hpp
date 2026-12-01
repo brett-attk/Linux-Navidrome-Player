@@ -30,7 +30,8 @@ namespace radio::ui {
 class MainWindow {
  public:
   // `explicit` prevents accidental MainWindow window = app; conversions.
-  explicit MainWindow(AdwApplication* app);
+  // opengl_home_fx enables the GtkGLArea beat-stage path (CLI --opengl-home-fx).
+  explicit MainWindow(AdwApplication* app, bool opengl_home_fx = false);
   ~MainWindow();
   void present();
 
@@ -89,6 +90,8 @@ class MainWindow {
   void stop_beat_stage_timer();
   bool on_beat_stage_tick();
   void sync_beat_stage_active();
+  void install_shortcuts();
+  bool on_key_pressed(guint keyval, GdkModifierType state);
   void apply_eq_settings(const audio::EqSettings& settings);
   void apply_song_annotation_locally(const std::string& song_id,
                                      const subsonic::Annotations& annotations);
@@ -163,6 +166,7 @@ class MainWindow {
   std::vector<lyrics::LyricsSourceOption> lyrics_sources_;
   bool lyrics_available_ = false;
   bool lyrics_drawer_expanded_window_ = false;
+  bool opengl_home_fx_ = false;
   AppConfig config_;
 
   std::vector<subsonic::Artist> artists_;

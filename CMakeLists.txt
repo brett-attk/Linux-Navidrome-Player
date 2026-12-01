@@ -13,6 +13,7 @@ pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
 pkg_check_modules(GST_AUDIO REQUIRED IMPORTED_TARGET gstreamer-audio-1.0)
 pkg_check_modules(LIBSOUP REQUIRED IMPORTED_TARGET libsoup-3.0)
 pkg_check_modules(GDKPIXBUF REQUIRED IMPORTED_TARGET gdk-pixbuf-2.0)
+pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
 
 find_package(nlohmann_json 3.2.0 QUIET)
 if(NOT nlohmann_json_FOUND)
@@ -69,6 +70,7 @@ add_executable(radio-player
 target_link_libraries(radio-player PRIVATE
   radio-core
   PkgConfig::ADWAITA
+  PkgConfig::EPOXY
 )
 
 target_compile_options(radio-player PRIVATE -Wall -Wextra -Wpedantic)
