@@ -63,6 +63,10 @@ LyricsWindow::LyricsWindow(lyrics::LyricsDocument doc, DeleteCb on_delete,
 }
 
 LyricsWindow::~LyricsWindow() {
+  if (resync_idle_id_ != 0) {
+    g_source_remove(resync_idle_id_);
+    resync_idle_id_ = 0;
+  }
   open_ = false;
   on_closed_ = {};
   on_delete_ = {};
@@ -295,9 +299,13 @@ void LyricsWindow::present() {
   // Value set during build() can be lost before the scale is parented/mapped;
   // re-apply the saved offset now and once more on the next idle.
   sync_timing_scale();
-  g_idle_add(
+  if (resync_idle_id_ != 0) {
+    g_source_remove(resync_idle_id_);
+  }
+  resync_idle_id_ = g_idle_add(
       +[](gpointer self) -> gboolean {
         auto* w = static_cast<LyricsWindow*>(self);
+        w->resync_idle_id_ = 0;
         if (w->open_ && w->timing_scale_) {
           w->sync_timing_scale();
         }

@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <exception>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -53,7 +54,17 @@ inline void fail(const char* file, int line, const std::string& message) {
 
 inline int run_all() {
   int passed = 0;
-  const auto& tests = registry();
+  // RADIO_TEST_FILTER=Suite or Suite.name: run only tests whose full name
+  // contains that text.
+  const char* filter = std::getenv("RADIO_TEST_FILTER");
+  std::vector<TestCase> tests;
+  for (const auto& t : registry()) {
+    const std::string full = std::string(t.suite) + "." + t.name;
+    if (filter == nullptr || *filter == '\0' ||
+        full.find(filter) != std::string::npos) {
+      tests.push_back(t);
+    }
+  }
   std::cout << "[radio-tests] running " << tests.size() << " test(s)\n";
   for (const auto& t : tests) {
     const std::size_t before = failures().size();
@@ -108,8 +119,8 @@ inline int run_all() {
 #define CHECK_EQ(a, b)                                                        \
   do {                                                                        \
     ++::radio::test::checks();                                                \
-    const auto& _ra = (a);                                                    \
-    const auto& _rb = (b);                                                    \
+    const auto _ra = (a);                                                     \
+    const auto _rb = (b);                                                     \
     if (!(_ra == _rb)) {                                                      \
       std::ostringstream _oss;                                                \
       _oss << "CHECK_EQ(" #a ", " #b ") failed: " << _ra << " != " << _rb;    \
@@ -120,8 +131,8 @@ inline int run_all() {
 #define CHECK_NE(a, b)                                                        \
   do {                                                                        \
     ++::radio::test::checks();                                                \
-    const auto& _ra = (a);                                                    \
-    const auto& _rb = (b);                                                    \
+    const auto _ra = (a);                                                     \
+    const auto _rb = (b);                                                     \
     if (_ra == _rb) {                                                         \
       std::ostringstream _oss;                                                \
       _oss << "CHECK_NE(" #a ", " #b ") failed: both are " << _ra;            \

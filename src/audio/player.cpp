@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>
@@ -44,6 +46,22 @@ bool link_tee_pad(GstElement* tee, GstElement* sink_element) {
   return ok;
 }
 
+// The audible output. RADIO_AUDIO_SINK names another sink factory (tests use
+// "fakesink" so they make no sound and need no audio device). A substitute
+// sink still runs in real time.
+GstElement* make_output_sink() {
+  const char* name = g_getenv("RADIO_AUDIO_SINK");
+  if (name == nullptr || *name == '\0') {
+    return gst_element_factory_make("autoaudiosink", "real-sink");
+  }
+  GstElement* sink = gst_element_factory_make(name, "real-sink");
+  if (sink != nullptr &&
+      g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "sync") != nullptr) {
+    g_object_set(sink, "sync", TRUE, nullptr);
+  }
+  return sink;
+}
+
 void abandon_element(GstElement*& element) {
   if (element) {
     gst_object_unref(element);
@@ -54,7 +72,7 @@ void abandon_element(GstElement*& element) {
 // Play-only sink used when the optional visualizer branch cannot be built.
 GstElement* build_play_only_sink() {
   auto* bin = gst_bin_new("radio-audio-sink");
-  auto* sink = gst_element_factory_make("autoaudiosink", "real-sink");
+  auto* sink = make_output_sink();
   if (!bin || !sink) {
     abandon_element(bin);
     abandon_element(sink);
@@ -157,7 +175,7 @@ void Player::build_audio_sink() {
   auto* bin = gst_bin_new("radio-audio-sink");
   auto* tee = gst_element_factory_make("tee", "audio-tee");
   auto* q_play = gst_element_factory_make("queue", "play-queue");
-  auto* sink = gst_element_factory_make("autoaudiosink", "real-sink");
+  auto* sink = make_output_sink();
   auto* q_viz = gst_element_factory_make("queue", "viz-queue");
   auto* convert = gst_element_factory_make("audioconvert", "viz-convert");
   auto* spectrum = gst_element_factory_make("spectrum", "spectrum");
@@ -498,12 +516,14 @@ void Player::apply_pending_seek() {
   if (!pipeline_ || pending_seek_ns_ < 0) {
     return;
   }
-  const gint64 pos = pending_seek_ns_;
-  pending_seek_ns_ = -1;
-  gst_element_seek_simple(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
-                          static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH |
-                                                    GST_SEEK_FLAG_KEY_UNIT),
-                          pos);
+  // Stays pending if refused (still prerolling); the next ASYNC_DONE or
+  // state change tries again.
+  if (gst_element_seek_simple(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
+                              static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH |
+                                                        GST_SEEK_FLAG_KEY_UNIT),
+                              pending_seek_ns_)) {
+    pending_seek_ns_ = -1;
+  }
 }
 
 void Player::play_uri(const std::string& uri, std::int64_t start_position_ns) {
@@ -600,10 +620,21 @@ void Player::seek_ns(std::int64_t position_ns) {
     pending_seek_ns_ = position_ns;
     return;
   }
-  gst_element_seek_simple(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
-                          static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH |
-                                                    GST_SEEK_FLAG_KEY_UNIT),
-                          position_ns);
+  // Until the pipeline has prerolled, GStreamer can accept a seek and still
+  // drop it. Keep it pending; ASYNC_DONE / reaching PLAYING applies it.
+  GstState current = GST_STATE_VOID_PENDING;
+  GstState pending = GST_STATE_VOID_PENDING;
+  gst_element_get_state(GST_ELEMENT(pipeline_), &current, &pending, 0);
+  if (current < GST_STATE_PAUSED || pending != GST_STATE_VOID_PENDING) {
+    pending_seek_ns_ = position_ns;
+    return;
+  }
+  if (!gst_element_seek_simple(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
+                               static_cast<GstSeekFlags>(
+                                   GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT),
+                               position_ns)) {
+    pending_seek_ns_ = position_ns;
+  }
 }
 
 void Player::seek(double fraction) {
@@ -751,6 +782,49 @@ std::int64_t Player::duration_ns() const {
     return 0;
   }
   return dur;
+}
+
+std::size_t purge_stale_download_buffers(const std::string& dir,
+                                         const std::string& prefix) {
+  namespace fs = std::filesystem;
+  if (dir.empty() || prefix.empty()) {
+    return 0;
+  }
+  // mkstemp-style name: exactly "<prefix>-" plus six letters/digits.
+  const std::string lead = prefix + "-";
+  auto is_buffer_name = [&lead](const std::string& name) {
+    if (name.size() != lead.size() + 6 || name.compare(0, lead.size(), lead) != 0) {
+      return false;
+    }
+    return std::all_of(name.begin() + static_cast<std::ptrdiff_t>(lead.size()),
+                       name.end(), [](unsigned char c) { return std::isalnum(c); });
+  };
+
+  std::size_t removed = 0;
+  std::uintmax_t bytes = 0;
+  std::error_code ec;
+  fs::directory_iterator it(dir, ec);
+  for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+    std::error_code entry_ec;
+    if (!it->is_regular_file(entry_ec) ||
+        !is_buffer_name(it->path().filename().string())) {
+      continue;
+    }
+    std::error_code size_ec;
+    const auto size = it->file_size(size_ec);
+    // Unlinking a file another process still has open is harmless on
+    // Linux: its reader keeps the data until it closes the file.
+    if (fs::remove(it->path(), entry_ec)) {
+      ++removed;
+      bytes += size_ec ? 0 : size;
+    }
+  }
+  if (removed > 0) {
+    util::log_info("audio", "removed stale download buffers count=" +
+                                std::to_string(removed) +
+                                " bytes=" + std::to_string(bytes));
+  }
+  return removed;
 }
 
 }  // namespace radio::audio

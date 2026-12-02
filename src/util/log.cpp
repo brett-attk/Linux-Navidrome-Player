@@ -33,8 +33,20 @@
 
 namespace fs = std::filesystem;
 
+#ifdef RADIO_COVERAGE
+extern "C" void __gcov_dump(void);
+#endif
+
 namespace radio::util {
 namespace {
+
+// Coverage builds only: a process that dies from a signal never writes its
+// gcov counters, which would hide the tested crash paths from the report.
+void flush_coverage_before_death() {
+#ifdef RADIO_COVERAGE
+  __gcov_dump();
+#endif
+}
 
 constexpr std::size_t kMaxQueuedLines = 512;
 constexpr std::uintmax_t kRotateBytes = 2 * 1024 * 1024;  // 2 MiB
@@ -572,6 +584,7 @@ void on_fatal_signal(int sig, siginfo_t* info, void* context) {
     struct sigaction reset {};
     reset.sa_handler = SIG_DFL;
     sigaction(sig, &reset, nullptr);
+    flush_coverage_before_death();
     raise(sig);
     return;
   }
@@ -607,6 +620,7 @@ void on_fatal_signal(int sig, siginfo_t* info, void* context) {
     struct sigaction reset {};
     reset.sa_handler = SIG_DFL;
     sigaction(sig, &reset, nullptr);
+    flush_coverage_before_death();
     raise(sig);
     return;
   }
@@ -704,6 +718,7 @@ void on_fatal_signal(int sig, siginfo_t* info, void* context) {
   struct sigaction reset {};
   reset.sa_handler = SIG_DFL;
   sigaction(sig, &reset, nullptr);
+  flush_coverage_before_death();
   raise(sig);
 }
 
@@ -741,6 +756,7 @@ void on_terminate() {
   if (fd >= 0) {
     ::fsync(fd);
   }
+  flush_coverage_before_death();
   std::abort();
 }
 

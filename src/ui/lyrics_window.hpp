@@ -96,6 +96,9 @@ class LyricsWindow {
   ClosedCb on_closed_;
   OffsetCb on_offset_;
   bool open_ = false;
+  // Pending idle re-sync from present(); removed in the destructor so it
+  // cannot run on a closed (freed) panel.
+  unsigned resync_idle_id_ = 0;
   bool synced_ = false;
   bool updating_sources_ = false;
   bool updating_timing_ = false;

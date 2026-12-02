@@ -60,6 +60,7 @@ LyricsService::~LyricsService() {
         state_->jobs.pop();
       }
     }
+    g_cancellable_cancel(state_->cancel);
     state_->cv.notify_all();
   }
   if (worker_.joinable()) {
@@ -211,7 +212,7 @@ void LyricsService::worker_main(std::shared_ptr<SharedState> state) {
       } else if (auto cached = LyricsStore::load(job.song.id)) {
         doc = *cached;
       }
-      const FetchResult listed = list_lrclib_sources(job.song);
+      const FetchResult listed = list_lrclib_sources(job.song, state->cancel);
       if (!listed.error.empty()) {
         util::log_warn("lyrics", "sources list failed id=" + job.song.id +
                                      " msg=\"" + listed.error + "\"");
@@ -242,9 +243,9 @@ void LyricsService::worker_main(std::shared_ptr<SharedState> state) {
 
     FetchResult result;
     if (job.select_id && *job.select_id > 0) {
-      result = fetch_lrclib_by_id(job.song, *job.select_id);
+      result = fetch_lrclib_by_id(job.song, *job.select_id, state->cancel);
     } else {
-      result = fetch_lrclib(job.song, skip_ids);
+      result = fetch_lrclib(job.song, skip_ids, state->cancel);
     }
 
     if (result.ok) {

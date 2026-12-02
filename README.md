@@ -38,6 +38,7 @@ sudo apt install \
   gstreamer1.0-plugins-bad \
   gstreamer1.0-libav \
   libsoup-3.0-dev \
+  libepoxy-dev \
   nlohmann-json3-dev
 ```
 
@@ -56,6 +57,7 @@ sudo dnf install \
   gstreamer1-plugins-bad-free \
   gstreamer1-plugin-libav \
   libsoup3-devel \
+  libepoxy-devel \
   json-devel
 ```
 
@@ -73,8 +75,11 @@ sudo pacman -S --needed \
   gst-plugins-bad \
   gst-libav \
   libsoup3 \
+  libepoxy \
   nlohmann-json
 ```
+
+To run the UI tests you also need Xvfb: `xvfb` (Debian/Ubuntu), `xorg-x11-server-Xvfb` (Fedora) or `xorg-server-xvfb` (Arch). Without it they are skipped.
 
 ---
 
@@ -119,6 +124,7 @@ cmake --build build -j"$(nproc)"
 |--------|------|
 | App | `build/radio-player` |
 | Unit tests | `build/radio-tests` |
+| UI tests | `build/radio-ui-tests` |
 
 ---
 
@@ -128,6 +134,7 @@ cmake --build build -j"$(nproc)"
 ./build/radio-player
 
 # Optional: richer OpenGL Home beat visuals (falls back to Cairo if GL fails)
+# Needs desktop OpenGL 3.3 core or OpenGL ES 3.0 (e.g. ARM boards).
 ./build/radio-player --opengl-home-fx
 ```
 
@@ -189,10 +196,45 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-Or run the test binary directly:
+There are two test binaries:
+
+- `radio-tests`: everything below the UI (Subsonic client, library sync, lyrics, playback, config, logging). Network tests talk to a small HTTP server inside the test process, and playback goes to a silent GStreamer `fakesink`, so nothing needs a real server or sound card.
+- `radio-ui-tests`: the GTK side, including the whole main window against a fake Navidrome (browse, play, rate, lyrics, karaoke, mini mode, shutdown), every beat visual with Cairo and OpenGL, and the dialogs. It re-runs itself inside a private Xvfb server, so no windows appear on your desktop. Without `xvfb-run` (package `xvfb`) it is skipped. Any GTK warning or critical fails the test.
+
+Run one directly, optionally filtered by name:
 
 ```bash
 ./build/radio-tests
+RADIO_TEST_FILTER=LyricsService ./build/radio-tests
+RADIO_TEST_FILTER=MainWindowUi ./build/radio-ui-tests
+```
+
+Neither binary touches your real config, session, lyrics cache or log: the UI tests use temporary XDG directories.
+
+Line coverage (no extra tools beyond GCC's `gcov`):
+
+```bash
+cmake -S . -B build-cov -DCMAKE_BUILD_TYPE=Debug -DRADIO_COVERAGE=ON
+cmake --build build-cov -j"$(nproc)"
+python3 scripts/coverage.py build-cov --min 78 --min-ui 78
+```
+
+When Claude Code works in this repository, a Stop hook (`.claude/settings.json` → `scripts/ai-test-gate.py`) builds and runs both test binaries in `build-check/` every time it finishes a turn, and sends any failure back to it to fix. Once the tests pass it also rebuilds the app in `build/` (`build/radio-player`), so it is ready to run without building it yourself. It is skipped when no file under `src/`, `tests/` or `CMakeLists.txt` changed since the last passing run.
+
+Random UI clicks against a live window (needs a graphical session, and Radio Player must not already be running). The script prints a seed you can pass back to replay a failure. It restores `~/.config/radio-player/config.json` and `session.json` when it finishes.
+
+```bash
+python3 scripts/chaos-monkey.py
+python3 scripts/chaos-monkey.py --seed 61351128 --sessions 3 --actions 40
+```
+
+To catch memory errors (use-after-free, overflows) while clicking around, build with AddressSanitizer and UBSan and point the script at that binary. A sanitizer report on stderr counts as a failure.
+
+```bash
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DRADIO_SANITIZE=ON
+cmake --build build-asan -j"$(nproc)"
+ASAN_OPTIONS=detect_leaks=0 ctest --test-dir build-asan --output-on-failure
+ASAN_OPTIONS=detect_leaks=0 python3 scripts/chaos-monkey.py --binary build-asan/radio-player
 ```
 
 ---
@@ -285,7 +327,7 @@ gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || tr
 - **Lyrics**: while a song plays, lyrics are fetched in the background from [LRCLIB](https://lrclib.net/) (cached locally). The **Aa** button next to EQ pulses when lyrics are ready; open the side panel for karaoke-style highlighting. Honors LRCLIB fields (including `lyricsfile` / word-sync when present), LRC metadata and `[offset:]`, enhanced word tags, and estimated audio-output latency. Use the **Available sources** dropdown to switch LRCLIB matches, and the timing slider (**Slow down** ↔ **Speed up**) to shift highlight timing (saved per song/source and restored next time). Use **Delete lyrics** if the match is wrong — it clears the cache and fetches again (preferring another LRCLIB match). Karaoke state is fully reset on each track change. Fullscreen karaoke uses that same timing, including the slider nudge.
 - **Equalizer** (10 bands) with genre presets; turn it off for normal/flat sound
 - Optional **local network discovery** to find a Navidrome server without typing its address
-- **Minimal player** mode: hide the browse panes and shrink to a compact, draggable player window (toggle in the player bar; preference is remembered)
+- **Minimal player** mode: hide the browse panes and shrink to a compact, draggable player window (toggle in the player bar; preference is remembered). The mini window has only minimize and close buttons: it cannot be maximized, and karaoke fullscreen (and **F11**) is unavailable until you expand back to the full player. A window that was maximized before mini mode is maximized again when you expand
 - **Beat stage** on Home while a song is playing: random on-beat visuals (fireworks, neon bars, color snow, starfield, and more) with shifting colors. Click to lock/unlock the current animation; **Ctrl+Shift+A** skips to the next one. Pass `--opengl-home-fx` for OpenGL rendering (additive glow plus perspective 3D on starfield/tunnel/orbits; falls back to Cairo if GL init fails). The fullscreen button in the player bar (or **F11**; **Escape** leaves) fills the screen with that same stage — OpenGL when the flag is on, otherwise Cairo — and overlays a scrolling lyric column: several rows stay visible, the current row stays bright inside the middle half of the screen, and the others fade as they move off. Fullscreen hides the click-to-lock hint, ignores clicks so a pinned animation stays pinned, and hides the pointer after a few seconds until you move it. It also skips the title, artist, and album text animations (Title Wave, Name Halo, Credit Fly, Echo Stack) so they do not cover the lyrics; a pinned text animation returns when you leave. Analysis runs on a leaky side-chain so **playback stays primary** if visuals fall behind
 - **Background library sync**: Home rows and artists refresh periodically on a worker thread with its own network session (~45s after connect, then about every 3 minutes), so new server content appears without navigating away — and without interrupting playback
 
@@ -301,7 +343,8 @@ src/                 Application source code
   subsonic/          Navidrome / Subsonic API client
   lyrics/            Lyrics store, LRC parse, LRCLIB fetch, background service
   util/              Shared helpers (logging, scrobble rules, safe callbacks)
-tests/               Unit tests (queue, config/session, scrobble, beat math, …)
+tests/               Unit tests (radio-tests); tests/ui/ holds the GTK tests (radio-ui-tests)
+scripts/             CLI tools (chaos-monkey.py randomly clicks the live app)
 data/icons/          Application icon
 data/*.desktop.in    Desktop menu entry template
 CMakeLists.txt       Build instructions for CMake

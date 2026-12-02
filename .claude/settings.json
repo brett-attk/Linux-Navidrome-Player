@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/ai-test-gate.py\"",
+            "timeout": 900,
+            "statusMessage": "Running unit tests and rebuilding the app"
+          }
+        ]
+      }
+    ]
+  }
+}

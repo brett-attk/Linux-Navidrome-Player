@@ -2,8 +2,12 @@
 
 #include <gtk/gtk.h>
 
+#include "ui/gl_object.hpp"
+
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -18,6 +22,11 @@ namespace radio::ui {
 // sprites, and additive ribbon strokes.
 class BeatStage {
  public:
+  // Simulation step. tick() advances exactly this much time; callers driving
+  // it from the frame clock should accumulate real time and step in units of
+  // this so animation speed does not depend on the display refresh rate.
+  static constexpr double kStepSeconds = 1.0 / 60.0;
+
   BeatStage();
   ~BeatStage();
 
@@ -31,6 +40,10 @@ class BeatStage {
   // false.
   bool set_use_opengl(bool enabled);
   bool use_opengl() const { return use_opengl_; }
+  // Called when the renderer actually in use changes outside set_use_opengl,
+  // i.e. when OpenGL fails at realize or render time and the stage falls
+  // back to Cairo. The argument is the new use_opengl() value.
+  void set_renderer_changed_callback(std::function<void(bool)> callback);
   bool effect_locked() const { return effect_locked_; }
   // Fullscreen karaoke: no lock tooltip or click-to-toggle. A lock set
   // beforehand stays set.
@@ -43,6 +56,13 @@ class BeatStage {
   // Drive title/artist/album text FX from the now-playing track.
   void set_track_info(std::string title, std::string artist, std::string album);
   void on_levels(float bass, float overall);
+  // Idle scene, OpenGL only: a mirror ball spinning slowly under a spotlight
+  // and throwing sparkles around the room. Request it while the stage is
+  // visible and nothing is playing; it cross-fades with the beat effects.
+  // Under Cairo (or if its shader fails) the request is ignored.
+  void set_idle_scene(bool show);
+  // The idle scene needs frames: shown, or still fading out.
+  bool idle_scene_running() const;
   bool tick();
   void detach();
 
@@ -210,6 +230,10 @@ class BeatStage {
   void on_gl_unrealize();
   void gl_draw_frame(int width, int height);
   void gl_draw_shaded_backdrop(int width, int height);
+  // Compiled on first use; a failure disables only the idle scene.
+  bool ensure_disco_program();
+  void gl_draw_disco(int width, int height);
+  bool idle_scene_wanted() const;
   void gl_emit_point(float x, float y, float z, float r, float g, float b,
                      float a, float size);
   void gl_emit_sprite_quad(float x, float y, float r, float g, float b, float a,
@@ -229,11 +253,19 @@ class BeatStage {
   bool gl_log_errors(const char* where);
   static const char* effect_name(Effect effect);
   static const char* effect_label(Effect effect);
-  static unsigned compile_shader(unsigned type, const char* src,
+  // Uploads `verts` into gl_vbo_ (bound to GL_ARRAY_BUFFER), growing the
+  // buffer only when needed and orphaning it otherwise.
+  void gl_upload_vertices(const std::vector<GlVertex>& verts);
+  // `header` is the #version line (and precision for GLES) for the context.
+  static unsigned compile_shader(unsigned type, const char* header,
+                                 const char* src,
                                  const char* label);
   static unsigned link_program(unsigned vs, unsigned fs, const char* label);
 
-  GtkWidget* root_ = nullptr;           // GtkOverlay (public widget)
+  // GtkOverlay (public widget). BeatStage holds a strong ref (ref_sink) so
+  // the whole subtree stays valid until detach(), even after the window that
+  // showed it has been disposed.
+  GtkWidget* root_ = nullptr;
   GtkWidget* stage_stack_ = nullptr;    // GtkStack: cairo | gl
   GtkWidget* lock_icon_ = nullptr;      // Tiny lock overlaid bottom-right
   GtkWidget* foreground_ = nullptr;     // Optional overlay (karaoke lyrics)
@@ -246,19 +278,32 @@ class BeatStage {
   // then restored with the pin when presentation ends.
   bool parked_text_lock_ = false;
   Effect parked_text_effect_ = Effect::TitleWave;
+  // Click gestures connected with `this`; disconnected in detach().
+  std::vector<GtkGesture*> click_gestures_;
+  std::function<void(bool)> renderer_changed_;
   bool gl_ready_ = false;
   bool gl_failed_ = false;
   bool gl_logged_first_frame_ = false;
   bool gl_logged_active_geometry_ = false;
   bool gl_logged_zero_size_ = false;
   unsigned gl_frames_ = 0;
-  unsigned gl_program_ = 0;     // soft sprites + ribbons
-  unsigned gl_bg_program_ = 0;  // fullscreen shaded wash
-  unsigned gl_text_program_ = 0;  // textured title/artist quads
-  unsigned gl_vao_ = 0;
-  unsigned gl_empty_vao_ = 0;   // attribute-less fullscreen draws
-  unsigned gl_vbo_ = 0;
-  unsigned gl_text_tex_ = 0;
+  // Consecutive rendered frames that raised GL errors; fall back to Cairo
+  // once this reaches a limit instead of spamming the log forever.
+  int gl_error_frames_ = 0;
+  // GL error lines written this GL session (rate limiting).
+  unsigned gl_error_lines_ = 0;
+  // True when the context is OpenGL ES (3.0+) rather than desktop GL 3.3.
+  bool gl_is_gles_ = false;
+  GlObject gl_program_{GlObject::Kind::Program};       // sprites + ribbons
+  GlObject gl_bg_program_{GlObject::Kind::Program};    // shaded backdrop
+  GlObject gl_text_program_{GlObject::Kind::Program};  // title/artist quads
+  GlObject gl_disco_program_{GlObject::Kind::Program};  // idle mirror ball
+  GlObject gl_vao_{GlObject::Kind::VertexArray};
+  GlObject gl_empty_vao_{GlObject::Kind::VertexArray};  // attribute-less draws
+  GlObject gl_vbo_{GlObject::Kind::Buffer};
+  GlObject gl_text_tex_{GlObject::Kind::Texture};
+  // Bytes allocated in gl_vbo_ (see gl_upload_vertices).
+  std::size_t gl_vbo_capacity_ = 0;
   int gl_text_tex_w_ = 0;
   int gl_text_tex_h_ = 0;
   bool text_texture_dirty_ = true;
@@ -271,6 +316,11 @@ class BeatStage {
   int gl_bg_u_pulse_ = -1;
   int gl_bg_u_hue_ = -1;
   int gl_bg_u_spin_ = -1;
+  int gl_disco_u_resolution_ = -1;
+  int gl_disco_u_time_ = -1;
+  int gl_disco_u_alpha_ = -1;
+  // Disco shader failed to build: never retried, beat effects unaffected.
+  bool disco_failed_ = false;
   int gl_text_u_resolution_ = -1;
   int gl_text_u_tex_ = -1;
   int gl_text_u_pulse_ = -1;
@@ -284,6 +334,9 @@ class BeatStage {
   std::string track_album_;
 
   bool active_ = false;
+  bool idle_requested_ = false;
+  float idle_alpha_ = 0.0f;  // idle scene opacity, eased toward 0 or 1
+  float idle_time_ = 0.0f;   // idle scene clock (spin, sparkles)
   Effect effect_ = Effect::Fireworks;
   float bass_ = 0.0f;
   float overall_ = 0.0f;

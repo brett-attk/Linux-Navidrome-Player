@@ -13,6 +13,21 @@ namespace fs = std::filesystem;
 namespace radio {
 namespace {
 
+// A field of the wrong type keeps its default instead of discarding the
+// fields after it (json::value throws on a type mismatch).
+template <typename T>
+T field_or(const nlohmann::json& j, const char* key, T fallback) {
+  const auto it = j.find(key);
+  if (it == j.end()) {
+    return fallback;
+  }
+  try {
+    return it->get<T>();
+  } catch (...) {
+    return fallback;
+  }
+}
+
 nlohmann::json eq_to_json(const audio::EqSettings& eq) {
   nlohmann::json bands = nlohmann::json::array();
   for (double gain : eq.gains_db) {
@@ -30,12 +45,14 @@ audio::EqSettings eq_from_json(const nlohmann::json& j) {
   if (!j.is_object()) {
     return eq;
   }
-  eq.enabled = j.value("enabled", false);
-  eq.preset = j.value("preset", "Flat");
+  eq.enabled = field_or(j, "enabled", false);
+  eq.preset = field_or<std::string>(j, "preset", "Flat");
   if (j.contains("bands") && j["bands"].is_array()) {
     const auto& bands = j["bands"];
     for (std::size_t i = 0; i < audio::kEqBands && i < bands.size(); ++i) {
-      eq.gains_db[i] = bands[i].get<double>();
+      if (bands[i].is_number()) {
+        eq.gains_db[i] = bands[i].get<double>();
+      }
     }
   } else if (const auto* preset = audio::find_eq_preset(eq.preset)) {
     eq.gains_db = preset->gains_db;
@@ -68,11 +85,15 @@ AppConfig ConfigStore::load() {
   try {
     nlohmann::json j;
     in >> j;
-    cfg.server_url = j.value("server_url", "");
-    cfg.username = j.value("username", "");
-    cfg.password = j.value("password", "");
-    cfg.volume = j.value("volume", 0.8);
-    cfg.minimal_player = j.value("minimal_player", false);
+    if (!j.is_object()) {
+      util::log_warn("config", "load failed: not a JSON object");
+      return cfg;
+    }
+    cfg.server_url = field_or<std::string>(j, "server_url", "");
+    cfg.username = field_or<std::string>(j, "username", "");
+    cfg.password = field_or<std::string>(j, "password", "");
+    cfg.volume = field_or(j, "volume", 0.8);
+    cfg.minimal_player = field_or(j, "minimal_player", false);
     if (j.contains("eq")) {
       cfg.eq = eq_from_json(j["eq"]);
     }
@@ -105,10 +126,13 @@ bool ConfigStore::save(const AppConfig& config) {
 
     const auto tmp = file + ".tmp";
     {
-      std::ofstream out(tmp);
+      std::ofstream out(tmp, std::ios::trunc);
       if (!out) {
         return false;
       }
+      // Holds the server password: owner-only, before anything is written.
+      fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write,
+                      fs::perm_options::replace, ec);
       out << j.dump(2);
       if (!out) {
         fs::remove(tmp, ec);

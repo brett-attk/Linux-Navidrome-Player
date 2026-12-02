@@ -1,4 +1,5 @@
 #include "minitest.hpp"
+#include "test_helpers.hpp"
 
 #include "util/log.hpp"
 #include "util/safe.hpp"
@@ -23,7 +24,7 @@ TEST(SafeUtil, friendly_message) {
 
 TEST(SafeUtil, invoke_nothrow_swallows) {
   const auto path =
-      (std::filesystem::temp_directory_path() / "radio-player-safe-test.log")
+      (make_temp_dir("radio-player-safe-test") / "safe.log")
           .string();
   radio::util::log_shutdown();
   radio::util::log_init_for_test(path);

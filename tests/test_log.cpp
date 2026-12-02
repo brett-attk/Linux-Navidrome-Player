@@ -1,4 +1,5 @@
 #include "minitest.hpp"
+#include "test_helpers.hpp"
 
 #include "util/log.hpp"
 
@@ -28,7 +29,7 @@ std::string read_file(const fs::path& path) {
 }  // namespace
 
 TEST(Log, writes_levels_and_categories) {
-  const auto dir = fs::temp_directory_path() / "radio-player-log-test";
+  const auto dir = make_temp_dir("radio-player-log-test");
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);
@@ -56,7 +57,7 @@ TEST(Log, writes_levels_and_categories) {
 }
 
 TEST(Log, min_level_filters_debug) {
-  const auto dir = fs::temp_directory_path() / "radio-player-log-filter-test";
+  const auto dir = make_temp_dir("radio-player-log-filter-test");
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);
@@ -84,7 +85,7 @@ int wait_child(pid_t pid) {
 }
 
 TEST(Log, fatal_signal_is_written_synchronously) {
-  const auto dir = fs::temp_directory_path() / "radio-player-log-crash-test";
+  const auto dir = make_temp_dir("radio-player-log-crash-test");
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);
@@ -119,7 +120,7 @@ TEST(Log, fatal_signal_is_written_synchronously) {
 }
 
 TEST(Log, exit_signal_is_recorded) {
-  const auto dir = fs::temp_directory_path() / "radio-player-log-signal-test";
+  const auto dir = make_temp_dir("radio-player-log-signal-test");
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);
@@ -150,7 +151,7 @@ TEST(Log, exit_signal_is_recorded) {
 }
 
 TEST(Log, uncaught_exception_is_recorded) {
-  const auto dir = fs::temp_directory_path() / "radio-player-log-except-test";
+  const auto dir = make_temp_dir("radio-player-log-except-test");
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);
@@ -183,7 +184,7 @@ TEST(Log, uncaught_exception_is_recorded) {
 }
 
 TEST(Log, glib_warnings_are_copied_into_the_log) {
-  const auto dir = fs::temp_directory_path() / "radio-player-log-glib-test";
+  const auto dir = make_temp_dir("radio-player-log-glib-test");
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);

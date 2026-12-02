@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <mutex>
 #include <sstream>
+#include <string>
 
 using json = nlohmann::json;
 
@@ -43,9 +45,21 @@ std::string json_string_or_empty(const json& item, const char* key) {
   return {};
 }
 
+constexpr const char* kDefaultLrclibBase = "https://lrclib.net";
+
+std::mutex& base_url_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::string& base_url_storage() {
+  static std::string url = kDefaultLrclibBase;
+  return url;
+}
+
 std::string build_search_url(const subsonic::Song& song) {
   std::ostringstream oss;
-  oss << "https://lrclib.net/api/search?track_name=" << url_encode(song.title)
+  oss << lrclib_base_url() << "/api/search?track_name=" << url_encode(song.title)
       << "&artist_name=" << url_encode(song.artist);
   if (!song.album.empty()) {
     oss << "&album_name=" << url_encode(song.album);
@@ -234,7 +248,7 @@ LyricsSourceOption option_from_item(const json& item) {
 }
 
 std::string http_get(const std::string& url, guint* status_out,
-                     std::string* error_out) {
+                     std::string* error_out, GCancellable* cancel) {
   SoupSession* session = soup_session_new();
   if (!session) {
     if (error_out) {
@@ -258,7 +272,7 @@ std::string http_get(const std::string& url, guint* status_out,
       "radio-player/0.1.0 (https://github.com/brett-attk/Linux-Navidrome-Player)");
 
   GError* error = nullptr;
-  GBytes* bytes = soup_session_send_and_read(session, msg, nullptr, &error);
+  GBytes* bytes = soup_session_send_and_read(session, msg, cancel, &error);
   const guint status = soup_message_get_status(msg);
   if (status_out) {
     *status_out = status;
@@ -294,7 +308,7 @@ struct SearchRanked {
   bool not_found = false;
 };
 
-SearchRanked search_ranked(const subsonic::Song& song) {
+SearchRanked search_ranked(const subsonic::Song& song, GCancellable* cancel) {
   SearchRanked out;
   if (song.title.empty() || song.artist.empty()) {
     out.error = "missing title or artist";
@@ -303,7 +317,7 @@ SearchRanked search_ranked(const subsonic::Song& song) {
   const std::string url = build_search_url(song);
   guint status = 0;
   std::string net_error;
-  const std::string body = http_get(url, &status, &net_error);
+  const std::string body = http_get(url, &status, &net_error, cancel);
   if (!net_error.empty() && body.empty()) {
     out.error = net_error;
     return out;
@@ -359,6 +373,19 @@ std::vector<LyricsSourceOption> options_from_ranked(
 
 }  // namespace
 
+void set_lrclib_base_url(std::string base_url) {
+  while (!base_url.empty() && base_url.back() == '/') {
+    base_url.pop_back();
+  }
+  std::lock_guard<std::mutex> lock(base_url_mutex());
+  base_url_storage() = base_url.empty() ? kDefaultLrclibBase : base_url;
+}
+
+std::string lrclib_base_url() {
+  std::lock_guard<std::mutex> lock(base_url_mutex());
+  return base_url_storage();
+}
+
 std::string LyricsSourceOption::label() const {
   std::ostringstream oss;
   oss << "#" << external_id;
@@ -383,7 +410,8 @@ std::string LyricsSourceOption::label() const {
 }
 
 FetchResult fetch_lrclib(const subsonic::Song& song,
-                         const std::vector<std::int64_t>& skip_external_ids) {
+                         const std::vector<std::int64_t>& skip_external_ids,
+                         GCancellable* cancel) {
   FetchResult out;
   out.doc.song_id = song.id;
   out.doc.artist = song.artist;
@@ -396,7 +424,7 @@ FetchResult fetch_lrclib(const subsonic::Song& song,
                                 song.title + "\" artist=\"" + song.artist +
                                 "\" skips=" +
                                 std::to_string(skip_external_ids.size()));
-  const SearchRanked ranked = search_ranked(song);
+  const SearchRanked ranked = search_ranked(song, cancel);
   if (!ranked.error.empty()) {
     out.error = ranked.error;
     util::log_warn("lyrics", "lrclib search failed id=" + song.id + " msg=\"" +
@@ -458,7 +486,8 @@ FetchResult fetch_lrclib(const subsonic::Song& song,
 }
 
 FetchResult fetch_lrclib_by_id(const subsonic::Song& song,
-                               std::int64_t external_id) {
+                               std::int64_t external_id,
+                               GCancellable* cancel) {
   FetchResult out;
   out.doc.song_id = song.id;
   out.doc.artist = song.artist;
@@ -474,7 +503,7 @@ FetchResult fetch_lrclib_by_id(const subsonic::Song& song,
 
   // Prefer the chosen record from search results when present (avoids a
   // second download). Fall back to GET /api/get/{id}.
-  const SearchRanked ranked = search_ranked(song);
+  const SearchRanked ranked = search_ranked(song, cancel);
   if (!ranked.error.empty()) {
     out.error = ranked.error;
     util::log_warn("lyrics", "lrclib select search failed id=" + song.id +
@@ -501,12 +530,12 @@ FetchResult fetch_lrclib_by_id(const subsonic::Song& song,
   }
 
   const std::string url =
-      "https://lrclib.net/api/get/" + std::to_string(external_id);
+      lrclib_base_url() + "/api/get/" + std::to_string(external_id);
   util::log_debug("lyrics", "lrclib get-by-id song=" + song.id +
                                 " external_id=" + std::to_string(external_id));
   guint status = 0;
   std::string net_error;
-  const std::string body = http_get(url, &status, &net_error);
+  const std::string body = http_get(url, &status, &net_error, cancel);
   if (!net_error.empty() && body.empty()) {
     out.error = net_error;
     util::log_warn("lyrics", "lrclib get-by-id network id=" + song.id +
@@ -561,10 +590,11 @@ FetchResult fetch_lrclib_by_id(const subsonic::Song& song,
   }
 }
 
-FetchResult list_lrclib_sources(const subsonic::Song& song) {
+FetchResult list_lrclib_sources(const subsonic::Song& song,
+                                GCancellable* cancel) {
   FetchResult out;
   out.doc.song_id = song.id;
-  const SearchRanked ranked = search_ranked(song);
+  const SearchRanked ranked = search_ranked(song, cancel);
   if (!ranked.error.empty()) {
     out.error = ranked.error;
     return out;

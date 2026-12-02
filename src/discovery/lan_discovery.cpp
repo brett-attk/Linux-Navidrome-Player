@@ -1,4 +1,5 @@
 #include "discovery/lan_discovery.hpp"
+#include "discovery/lan_discovery_detail.hpp"
 
 #include <glib.h>
 #include <libsoup/soup.h>
@@ -16,9 +17,11 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -68,6 +71,10 @@ void post_done(CallbackBundle* bundle, std::vector<ServerInfo> servers) {
       },
       payload);
 }
+
+}  // namespace
+
+namespace detail {
 
 std::string normalize_url(std::string url) {
   while (!url.empty() && url.back() == '/') {
@@ -178,18 +185,78 @@ std::vector<std::string> local_subnet_hosts() {
     if (__builtin_popcount(mask) < 24) {
       continue;
     }
-    const uint32_t network = ip & mask;
-    const uint32_t broadcast = network | ~mask;
-    for (uint32_t host = network + 1; host < broadcast; ++host) {
-      in_addr in{};
-      in.s_addr = htonl(host);
-      char buf[INET_ADDRSTRLEN] = {};
-      inet_ntop(AF_INET, &in, buf, sizeof(buf));
-      hosts.insert(buf);
+    for (auto& host : subnet_hosts(ip, mask)) {
+      hosts.insert(std::move(host));
     }
   }
   freeifaddrs(ifaddr);
   return {hosts.begin(), hosts.end()};
+}
+
+std::vector<std::string> subnet_hosts(uint32_t ip, uint32_t mask) {
+  std::vector<std::string> hosts;
+  if ((ip & 0xff000000u) == 0x7f000000u || __builtin_popcount(mask) < 24) {
+    return hosts;
+  }
+  const uint32_t network = ip & mask;
+  const uint32_t broadcast = network | ~mask;
+  for (uint32_t host = network + 1; host < broadcast; ++host) {
+    in_addr in{};
+    in.s_addr = htonl(host);
+    char buf[INET_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET, &in, buf, sizeof(buf));
+    hosts.emplace_back(buf);
+  }
+  return hosts;
+}
+
+std::optional<ServerInfo> parse_jellyfin_reply(std::string_view reply) {
+  try {
+    const auto j = nlohmann::json::parse(reply);
+    if (!j.is_object()) {
+      return std::nullopt;
+    }
+    ServerInfo info;
+    const auto address = j.find("Address");
+    if (address != j.end() && address->is_string()) {
+      info.url = normalize_url(address->get<std::string>());
+    }
+    const auto name = j.find("Name");
+    info.name = name != j.end() && name->is_string() ? name->get<std::string>()
+                                                     : "Navidrome";
+    info.source = "udp";
+    if (info.url.empty()) {
+      return std::nullopt;
+    }
+    return info;
+  } catch (...) {
+    return std::nullopt;  // malformed reply
+  }
+}
+
+std::vector<ServerInfo> merge_results(std::vector<ServerInfo> udp,
+                                      std::vector<ServerInfo> probed) {
+  std::map<std::string, ServerInfo> dedup;
+  for (auto& s : udp) {
+    auto key = normalize_url(s.url);
+    dedup[key] = std::move(s);
+  }
+  for (auto& s : probed) {
+    auto key = normalize_url(s.url);
+    if (!dedup.contains(key)) {
+      dedup[key] = std::move(s);
+    }
+  }
+  std::vector<ServerInfo> result;
+  result.reserve(dedup.size());
+  for (auto& [_, info] : dedup) {
+    result.push_back(std::move(info));
+  }
+  std::sort(result.begin(), result.end(),
+            [](const ServerInfo& a, const ServerInfo& b) {
+              return a.name < b.name;
+            });
+  return result;
 }
 
 std::vector<ServerInfo> jellyfin_udp_discover(unsigned timeout_ms) {
@@ -258,18 +325,9 @@ std::vector<ServerInfo> jellyfin_udp_discover(unsigned timeout_ms) {
     if (n <= 0) {
       continue;
     }
-    buf[n] = '\0';
-    try {
-      auto j = nlohmann::json::parse(buf);
-      ServerInfo info;
-      info.url = normalize_url(j.value("Address", ""));
-      info.name = j.value("Name", "Navidrome");
-      info.source = "udp";
-      if (!info.url.empty()) {
-        found.push_back(std::move(info));
-      }
-    } catch (...) {
-      // ignore malformed replies
+    if (auto info = parse_jellyfin_reply(
+            std::string_view(buf, static_cast<std::size_t>(n)))) {
+      found.push_back(std::move(*info));
     }
   }
 
@@ -317,7 +375,7 @@ std::vector<ServerInfo> port_probe_discover(LanDiscovery::ProgressCb progress,
   return found;
 }
 
-}  // namespace
+}  // namespace detail
 
 void LanDiscovery::start(ProgressCb progress, ResultCb done, unsigned timeout_ms) {
   auto* bundle = new CallbackBundle{std::move(progress), std::move(done)};
@@ -326,32 +384,14 @@ void LanDiscovery::start(ProgressCb progress, ResultCb done, unsigned timeout_ms
     try {
       // Strategy 1: Jellyfin-compatible UDP broadcast (Navidrome supports it).
       post_progress(bundle, "Broadcasting Jellyfin discovery…");
-      auto udp = jellyfin_udp_discover(timeout_ms);
+      auto udp = detail::jellyfin_udp_discover(timeout_ms);
 
       // Strategy 2: TCP probe common Navidrome port on the local subnet.
       post_progress(bundle, "Scanning LAN for port 4533…");
-      auto probed = port_probe_discover(bundle->progress, timeout_ms);
+      auto probed = detail::port_probe_discover(bundle->progress, timeout_ms);
 
-      std::map<std::string, ServerInfo> dedup;
-      for (auto& s : udp) {
-        dedup[normalize_url(s.url)] = std::move(s);
-      }
-      for (auto& s : probed) {
-        auto key = normalize_url(s.url);
-        if (!dedup.contains(key)) {
-          dedup[key] = std::move(s);
-        }
-      }
-
-      std::vector<ServerInfo> result;
-      result.reserve(dedup.size());
-      for (auto& [_, info] : dedup) {
-        result.push_back(std::move(info));
-      }
-      std::sort(result.begin(), result.end(),
-                [](const ServerInfo& a, const ServerInfo& b) {
-                  return a.name < b.name;
-                });
+      std::vector<ServerInfo> result =
+          detail::merge_results(std::move(udp), std::move(probed));
 
       post_progress(bundle,
                     result.empty() ? "No servers found"

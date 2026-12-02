@@ -166,13 +166,9 @@ void EqDialog::present() {
                              }
                            }),
                            this);
-  g_signal_connect(
-      window_, "close-request",
-      G_CALLBACK(+[](GtkWindow*, gpointer self) -> gboolean {
-        static_cast<EqDialog*>(self)->on_closed();
-        return FALSE;
-      }),
-      this);
+  // Closing the window (title bar, Escape, parent closing) always ends in
+  // "destroy", which frees the dialog. Freeing on "close-request" as well
+  // made "destroy" run on a deleted dialog.
   g_signal_connect_swapped(window_, "destroy",
                            G_CALLBACK(+[](gpointer self) {
                              static_cast<EqDialog*>(self)->on_closed();

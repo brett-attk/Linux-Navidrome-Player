@@ -34,46 +34,38 @@ const char* repeat_label(queue::RepeatMode mode) {
   return "off";
 }
 
-// Parent holds the only ref. Keep the widget alive across the move.
-void reparent_to_overlay(GtkWidget* widget, GtkOverlay* overlay) {
-  if (!GTK_IS_WIDGET(widget) || !GTK_IS_OVERLAY(overlay)) {
-    return;
+// The system's title-bar button layout (e.g. "icon:minimize,maximize,close")
+// without maximize, so mini mode keeps the user's button side and order.
+std::string decoration_layout_without_maximize() {
+  gchar* layout = nullptr;
+  if (GtkSettings* settings = gtk_settings_get_default()) {
+    g_object_get(settings, "gtk-decoration-layout", &layout, nullptr);
   }
-  g_object_ref(widget);
-  if (GtkWidget* parent = gtk_widget_get_parent(widget)) {
-    if (GTK_IS_STACK(parent)) {
-      gtk_stack_remove(GTK_STACK(parent), widget);
-    } else {
-      gtk_widget_unparent(widget);
+  const std::string source = layout != nullptr ? layout : ":minimize,close";
+  g_free(layout);
+  std::string out;
+  std::string item;
+  auto flush = [&] {
+    if (!item.empty() && item != "maximize") {
+      if (!out.empty() && out.back() != ':') {
+        out += ',';
+      }
+      out += item;
+    }
+    item.clear();
+  };
+  for (const char c : source) {
+    if (c == ',' || c == ':') {
+      flush();
+      if (c == ':') {
+        out += ':';
+      }
+    } else if (c != ' ') {
+      item += c;
     }
   }
-  gtk_overlay_set_child(overlay, widget);
-  g_object_unref(widget);
-}
-
-void reparent_to_stack(GtkWidget* widget, GtkStack* stack, const char* name) {
-  if (!GTK_IS_WIDGET(widget) || !GTK_IS_STACK(stack) || name == nullptr) {
-    return;
-  }
-  g_object_ref(widget);
-  if (GtkWidget* parent = gtk_widget_get_parent(widget)) {
-    if (GTK_IS_OVERLAY(parent) &&
-        gtk_overlay_get_child(GTK_OVERLAY(parent)) == widget) {
-      gtk_overlay_set_child(GTK_OVERLAY(parent), nullptr);
-    } else if (GTK_IS_STACK(parent)) {
-      gtk_stack_remove(GTK_STACK(parent), widget);
-    } else {
-      gtk_widget_unparent(widget);
-    }
-  }
-  GtkWidget* existing = gtk_stack_get_child_by_name(stack, name);
-  if (existing && existing != widget) {
-    gtk_stack_remove(stack, existing);
-  }
-  if (gtk_widget_get_parent(widget) != GTK_WIDGET(stack)) {
-    gtk_stack_add_named(stack, widget, name);
-  }
-  g_object_unref(widget);
+  flush();
+  return out;
 }
 
 GtkWidget* make_list_row(const std::string& title, const std::string& subtitle) {
@@ -196,12 +188,14 @@ MainWindow::MainWindow(AdwApplication* app, bool opengl_home_fx)
 }
 
 MainWindow::~MainWindow() {
+  // Destroy the window before the C++ side. GTK unrealizes it first, so the
+  // OpenGL area frees its resources through a BeatStage that is still alive,
+  // and then emits "destroy", which runs on_ui_destroyed() (clears window_).
+  if (ui_alive_ && GTK_IS_WINDOW(window_)) {
+    gtk_window_destroy(GTK_WINDOW(window_));
+  }
   if (ui_alive_) {
     on_ui_destroyed();
-  }
-  if (window_) {
-    gtk_window_destroy(GTK_WINDOW(window_));
-    window_ = nullptr;
   }
 }
 
@@ -210,6 +204,8 @@ void MainWindow::present() {
   if (config_.minimal_player) {
     set_minimal_player(true);
   }
+  // Nothing plays yet: start the idle scene if Home shows the stage.
+  sync_beat_stage_active();
   gtk_window_present(GTK_WINDOW(window_));
   if (config_.server_url.empty() || config_.username.empty()) {
     show_connect_dialog(true);
@@ -252,6 +248,10 @@ void MainWindow::on_ui_destroyed() {
   if (karaoke_fullscreen_) {
     leave_karaoke_fullscreen();
   }
+  if (karaoke_layout_log_id_) {
+    g_source_remove(karaoke_layout_log_id_);
+    karaoke_layout_log_id_ = 0;
+  }
   ui_alive_ = false;
   ++home_generation_;
   if (status_clear_id_) {
@@ -291,6 +291,7 @@ void MainWindow::on_ui_destroyed() {
   time_elapsed_ = nullptr;
   time_total_ = nullptr;
   status_label_ = nullptr;
+  server_dot_ = nullptr;
   favorite_button_ = nullptr;
   clear_rating_button_ = nullptr;
   cover_image_ = nullptr;
@@ -306,12 +307,19 @@ void MainWindow::on_ui_destroyed() {
   volume_box_ = nullptr;
   volume_scale_ = nullptr;
   toolbar_view_ = nullptr;
+  header_bar_ = nullptr;
   shell_ = nullptr;
   lyrics_slot_ = nullptr;
   browse_paned_ = nullptr;
   player_bar_ = nullptr;
   rating_buttons_.clear();
   window_ = nullptr;
+  if (content_ref_) {
+    // Last: finalizes the widget tree now that nothing here points into it.
+    GtkWidget* content = content_ref_;
+    content_ref_ = nullptr;
+    g_object_unref(content);
+  }
 }
 
 void MainWindow::build_ui() {
@@ -331,6 +339,7 @@ void MainWindow::build_ui() {
   // width (Wayland-safe; separate toplevels can't be positioned).
   shell_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   adw_application_window_set_content(window_, shell_);
+  content_ref_ = GTK_WIDGET(g_object_ref(shell_));
 
   toolbar_view_ = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
   gtk_widget_set_hexpand(GTK_WIDGET(toolbar_view_), TRUE);
@@ -345,9 +354,20 @@ void MainWindow::build_ui() {
   gtk_box_append(GTK_BOX(shell_), lyrics_slot_);
 
   auto* header = adw_header_bar_new();
+  header_bar_ = ADW_HEADER_BAR(header);
   adw_toolbar_view_add_top_bar(toolbar_view_, header);
 
-  auto* connect_btn = gtk_button_new_with_label("Server");
+  auto* connect_btn = gtk_button_new();
+  {
+    auto* content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    server_dot_ = gtk_drawing_area_new();  // styled entirely by CSS
+    gtk_widget_add_css_class(server_dot_, "server-dot");
+    gtk_widget_set_valign(server_dot_, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(content), server_dot_);
+    gtk_box_append(GTK_BOX(content), gtk_label_new("Server"));
+    gtk_button_set_child(GTK_BUTTON(connect_btn), content);
+  }
+  set_server_connected(false);
   g_signal_connect_swapped(connect_btn, "clicked",
                            G_CALLBACK(+[](gpointer self) {
                              static_cast<MainWindow*>(self)->show_connect_dialog(false);
@@ -392,6 +412,10 @@ void MainWindow::build_ui() {
   gtk_widget_set_size_request(left, 260, -1);
   gtk_paned_set_start_child(GTK_PANED(paned), left);
   gtk_paned_set_resize_start_child(GTK_PANED(paned), FALSE);
+  // Never squeeze the Home column below its 260px minimum. GtkPaned allows
+  // that by default, and right after mini mode (before the paned has a real
+  // position) it measured the column at width 0, which GTK warns about.
+  gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
 
   auto* switcher = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_add_css_class(switcher, "linked");
@@ -413,6 +437,12 @@ void MainWindow::build_ui() {
   gtk_box_append(GTK_BOX(left), GTK_WIDGET(browse_stack_));
 
   beat_stage_ = std::make_unique<BeatStage>();
+  beat_stage_->set_renderer_changed_callback([this](bool use_opengl) {
+    opengl_home_fx_ = use_opengl;
+    util::log_warn("ui", std::string{"Home beat visuals renderer changed to "} +
+                             (use_opengl ? "opengl" : "cairo") +
+                             "; see category=beat in " + util::log_path());
+  });
   if (opengl_home_fx_) {
     util::log_info("ui",
                    "enabling OpenGL Home beat visuals (--opengl-home-fx) "
@@ -760,6 +790,17 @@ void MainWindow::build_ui() {
       "}"
       ".karaoke-layer {"
       "  background-color: #080a14;"
+      "}"
+      ".server-dot {"
+      "  min-width: 8px;"
+      "  min-height: 8px;"
+      "  border-radius: 999px;"
+      "  border: 1px solid alpha(currentColor, 0.45);"
+      "  background-color: transparent;"
+      "}"
+      ".server-dot.connected {"
+      "  border-color: #2ec27e;"
+      "  background-color: #33d17a;"
       "}");
   gtk_style_context_add_provider_for_display(
       gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
@@ -786,12 +827,35 @@ void MainWindow::build_ui() {
       window_, "notify::fullscreened",
       G_CALLBACK(+[](GObject*, GParamSpec*, gpointer self) {
         auto* w = static_cast<MainWindow*>(self);
-        if (!w->ui_alive_ || w->leaving_karaoke_ || !w->karaoke_fullscreen_) {
+        if (!w->ui_alive_ || w->leaving_karaoke_) {
+          return;
+        }
+        if (!w->karaoke_fullscreen_) {
+          // Mini mode never goes fullscreen, whatever asked for it
+          // (compositor shortcut, window menu).
+          if (w->minimal_player_ && GTK_IS_WINDOW(w->window_) &&
+              gtk_window_is_fullscreen(GTK_WINDOW(w->window_))) {
+            util::log_info("ui", "fullscreen refused in minimal mode");
+            gtk_window_unfullscreen(GTK_WINDOW(w->window_));
+          }
           return;
         }
         if (GTK_IS_WINDOW(w->window_) &&
             !gtk_window_is_fullscreen(GTK_WINDOW(w->window_))) {
           w->leave_karaoke_fullscreen();
+        }
+      }),
+      this);
+  g_signal_connect(
+      window_, "notify::maximized",
+      G_CALLBACK(+[](GObject*, GParamSpec*, gpointer self) {
+        auto* w = static_cast<MainWindow*>(self);
+        // Mini mode has no maximize button; also undo title-bar
+        // double-click and compositor shortcuts.
+        if (w->ui_alive_ && w->minimal_player_ && GTK_IS_WINDOW(w->window_) &&
+            gtk_window_is_maximized(GTK_WINDOW(w->window_))) {
+          util::log_info("ui", "maximize refused in minimal mode");
+          gtk_window_unmaximize(GTK_WINDOW(w->window_));
         }
       }),
       this);
@@ -1271,13 +1335,22 @@ void MainWindow::connect_with(const AppConfig& cfg) {
   util::log_info("ui", "connecting host=" + cfg.server_url +
                            " user=" + cfg.username);
   set_status("Connecting…", 0);
+  set_server_connected(false);
   client_.set_credentials(cfg.server_url, cfg.username, cfg.password);
+  // set_credentials aborts in-flight calls, and their callbacks still run
+  // (with "Operation was cancelled"). Only this connect's ping may act.
+  const unsigned generation = ++connect_generation_;
   start_library_poller();
-  client_.ping([this](std::optional<subsonic::ClientError> err) {
-    if (!ui_alive_) {
+  client_.ping([this, generation](std::optional<subsonic::ClientError> err) {
+    if (!ui_alive_ || generation != connect_generation_) {
       return;
     }
+    set_server_connected(!err);
     if (err) {
+      // Home and artists were requested alongside the ping; drop whatever
+      // they still deliver from a server we could not connect to.
+      ++home_generation_;
+      ++artists_load_generation_;
       util::log_error("ui", "connect failed code=" +
                                 std::to_string(err->code) + " msg=\"" +
                                 err->message + "\"");
@@ -1290,9 +1363,26 @@ void MainWindow::connect_with(const AppConfig& cfg) {
     util::log_info("ui", "connected host=" + client_.base_url());
     set_status("Connected to " + client_.base_url());
     restore_playback_session();
-    load_home();
-    load_artists();
   });
+  // Not gated on the ping: a slow ping no longer delays Home and the artist
+  // list. The session shares connections, so this costs no extra handshake.
+  load_home();
+  load_artists();
+}
+
+void MainWindow::set_server_connected(bool connected) {
+  if (server_dot_ == nullptr) {
+    return;
+  }
+  if (connected) {
+    gtk_widget_add_css_class(server_dot_, "connected");
+  } else {
+    gtk_widget_remove_css_class(server_dot_, "connected");
+  }
+  gtk_widget_set_tooltip_text(
+      gtk_widget_get_parent(gtk_widget_get_parent(server_dot_)),
+      connected ? ("Connected to " + client_.base_url()).c_str()
+                : "Not connected to a server");
 }
 
 void MainWindow::start_library_poller() {
@@ -2413,10 +2503,13 @@ bool MainWindow::on_key_pressed(guint keyval, GdkModifierType state) {
   return false;
 }
 
+bool MainWindow::beat_stage_visible() const {
+  return ui_alive_ && (karaoke_fullscreen_ ||
+                       (!minimal_player_ && current_nav_ == NavPage::Home));
+}
+
 bool MainWindow::beat_stage_should_run() const {
-  return ui_alive_ && player_.state() == audio::State::Playing &&
-         (karaoke_fullscreen_ ||
-          (!minimal_player_ && current_nav_ == NavPage::Home));
+  return beat_stage_visible() && player_.state() == audio::State::Playing;
 }
 
 void MainWindow::on_toggle_karaoke_fullscreen() {
@@ -2431,28 +2524,51 @@ void MainWindow::enter_karaoke_fullscreen() {
   if (!ui_alive_ || karaoke_fullscreen_ || leaving_karaoke_) {
     return;
   }
+  if (minimal_player_) {
+    // Mini mode is a small fixed player; expand it first (F11 lands here).
+    util::log_info("ui", "karaoke fullscreen refused in minimal mode");
+    return;
+  }
   if (!beat_stage_ || !GTK_IS_WIDGET(beat_stage_->widget()) || !browse_stack_ ||
-      !GTK_IS_OVERLAY(karaoke_layer_) || !content_stack_ ||
-      !GTK_IS_WINDOW(window_)) {
+      !browse_paned_ || !GTK_IS_WINDOW(window_)) {
     return;
   }
 
-  auto* placeholder = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_set_hexpand(placeholder, TRUE);
-  gtk_widget_set_vexpand(placeholder, TRUE);
-
+  // Keep the stage parented where it already is. Unparenting unrealizes the
+  // GtkGLArea, and the new context's first frame aborts inside Mesa's LLVM
+  // shader compiler (malloc, SIGABRT). Expand this column to the screen
+  // instead so the existing context only resizes.
   gtk_widget_add_css_class(beat_stage_->widget(), "beat-stage-fill");
-  // Drop the click-to-lock tooltip before the stage covers the screen.
-  // Does not change effect_locked_.
   beat_stage_->set_presentation(true);
-  reparent_to_overlay(beat_stage_->widget(), GTK_OVERLAY(karaoke_layer_));
-  // Lyrics sit on the stage overlay, above the Cairo or GL child.
-  beat_stage_->set_foreground(karaoke_overlay_->widget());
-  if (!gtk_stack_get_child_by_name(browse_stack_, "home")) {
-    gtk_stack_add_named(browse_stack_, placeholder, "home");
-  } else {
-    g_object_ref_sink(placeholder);
-    g_object_unref(placeholder);
+  if (karaoke_overlay_) {
+    beat_stage_->set_foreground(karaoke_overlay_->widget());
+  }
+  gtk_stack_set_visible_child_name(browse_stack_, "home");
+
+  karaoke_paned_pos_ = gtk_paned_get_position(GTK_PANED(browse_paned_));
+  gtk_widget_set_visible(browse_paned_, TRUE);
+  gtk_paned_set_resize_start_child(GTK_PANED(browse_paned_), TRUE);
+  gtk_paned_set_resize_end_child(GTK_PANED(browse_paned_), FALSE);
+  // Hiding the library pane makes the paned measure the Home column at
+  // width 0, below its 260px minimum. Detach it instead so the column is
+  // the only pane and receives the full allocation.
+  if (GTK_IS_WIDGET(main_stack_) &&
+      gtk_paned_get_end_child(GTK_PANED(browse_paned_)) ==
+          GTK_WIDGET(main_stack_)) {
+    g_object_ref(main_stack_);
+    gtk_paned_set_end_child(GTK_PANED(browse_paned_), nullptr);
+    karaoke_detached_library_ = true;
+  }
+  if (GtkWidget* column = gtk_widget_get_parent(GTK_WIDGET(browse_stack_))) {
+    gtk_widget_set_hexpand(column, TRUE);
+    gtk_widget_set_vexpand(column, TRUE);
+    if (GtkWidget* switcher = gtk_widget_get_first_child(column);
+        switcher != nullptr && switcher != GTK_WIDGET(browse_stack_)) {
+      gtk_widget_set_visible(switcher, FALSE);
+    }
+  }
+  if (player_bar_) {
+    gtk_widget_set_visible(player_bar_, FALSE);
   }
 
   lyrics_drawer_hidden_for_karaoke_ =
@@ -2461,7 +2577,6 @@ void MainWindow::enter_karaoke_fullscreen() {
     gtk_widget_set_visible(lyrics_slot_, FALSE);
   }
 
-  gtk_stack_set_visible_child_name(content_stack_, "karaoke");
   if (toolbar_view_) {
     adw_toolbar_view_set_reveal_top_bars(toolbar_view_, FALSE);
     adw_toolbar_view_set_extend_content_to_top_edge(toolbar_view_, TRUE);
@@ -2478,10 +2593,31 @@ void MainWindow::enter_karaoke_fullscreen() {
   }
   sync_beat_stage_active();
   reveal_karaoke_cursor();
+  if (karaoke_layout_log_id_) {
+    g_source_remove(karaoke_layout_log_id_);
+  }
+  karaoke_layout_log_id_ = g_timeout_add(
+      400, +[](gpointer self) -> gboolean {
+        auto* window = static_cast<MainWindow*>(self);
+        window->karaoke_layout_log_id_ = 0;
+        if (!window->ui_alive_ || !window->karaoke_fullscreen_ ||
+            !window->beat_stage_ ||
+            !GTK_IS_WIDGET(window->beat_stage_->widget())) {
+          return G_SOURCE_REMOVE;
+        }
+        GtkWidget* stage = window->beat_stage_->widget();
+        util::log_info("ui",
+                       "karaoke stage size=" +
+                           std::to_string(gtk_widget_get_width(stage)) + "x" +
+                           std::to_string(gtk_widget_get_height(stage)));
+        return G_SOURCE_REMOVE;
+      },
+      this);
   util::log_info("ui", std::string{"karaoke fullscreen on renderer="} +
                            (beat_stage_->use_opengl() ? "opengl" : "cairo") +
                            " effect_lock=" +
-                           (beat_stage_->effect_locked() ? "true" : "false"));
+                           (beat_stage_->effect_locked() ? "true" : "false") +
+                           " gl_context=kept");
 }
 
 void MainWindow::leave_karaoke_fullscreen() {
@@ -2500,6 +2636,14 @@ void MainWindow::leave_karaoke_fullscreen() {
       g_source_remove(karaoke_cursor_hide_id_);
       karaoke_cursor_hide_id_ = 0;
     }
+    if (karaoke_layout_log_id_) {
+      g_source_remove(karaoke_layout_log_id_);
+      karaoke_layout_log_id_ = 0;
+    }
+    if (karaoke_detached_library_ && GTK_IS_WIDGET(main_stack_)) {
+      g_object_unref(main_stack_);
+      karaoke_detached_library_ = false;
+    }
     karaoke_cursor_hidden_ = false;
     leaving_karaoke_ = false;
     util::log_info("ui", "karaoke fullscreen off during destroy");
@@ -2512,21 +2656,50 @@ void MainWindow::leave_karaoke_fullscreen() {
   }
 
   cancel_karaoke_cursor_hide();
+  if (karaoke_layout_log_id_) {
+    g_source_remove(karaoke_layout_log_id_);
+    karaoke_layout_log_id_ = 0;
+  }
   if (beat_stage_) {
     beat_stage_->set_foreground(nullptr);
   }
 
-  if (beat_stage_ && GTK_IS_WIDGET(beat_stage_->widget()) && browse_stack_) {
+  if (beat_stage_ && GTK_IS_WIDGET(beat_stage_->widget())) {
     gtk_widget_remove_css_class(beat_stage_->widget(), "beat-stage-fill");
-    reparent_to_stack(beat_stage_->widget(), browse_stack_, "home");
-    if (current_nav_ == NavPage::Home) {
-      gtk_stack_set_visible_child_name(browse_stack_, "home");
+  }
+  if (browse_stack_ && current_nav_ == NavPage::Artists) {
+    gtk_stack_set_visible_child_name(browse_stack_, "artists");
+  }
+  if (browse_stack_) {
+    if (GtkWidget* column = gtk_widget_get_parent(GTK_WIDGET(browse_stack_))) {
+      if (GtkWidget* switcher = gtk_widget_get_first_child(column);
+          switcher != nullptr && switcher != GTK_WIDGET(browse_stack_)) {
+        gtk_widget_set_visible(switcher, TRUE);
+      }
     }
   }
-
-  if (content_stack_) {
-    gtk_stack_set_visible_child_name(content_stack_, "player");
+  if (browse_paned_) {
+    gtk_paned_set_resize_start_child(GTK_PANED(browse_paned_), FALSE);
+    gtk_paned_set_resize_end_child(GTK_PANED(browse_paned_), TRUE);
+    if (karaoke_detached_library_ && GTK_IS_WIDGET(main_stack_) &&
+        gtk_paned_get_end_child(GTK_PANED(browse_paned_)) == nullptr) {
+      gtk_paned_set_end_child(GTK_PANED(browse_paned_), GTK_WIDGET(main_stack_));
+      g_object_unref(main_stack_);
+      karaoke_detached_library_ = false;
+    }
+    gtk_paned_set_position(GTK_PANED(browse_paned_), karaoke_paned_pos_);
+    gtk_widget_set_visible(browse_paned_, !minimal_player_);
   }
+  if (browse_stack_) {
+    if (GtkWidget* column = gtk_widget_get_parent(GTK_WIDGET(browse_stack_))) {
+      gtk_widget_set_hexpand(column, FALSE);
+      gtk_widget_set_vexpand(column, FALSE);
+    }
+  }
+  if (player_bar_) {
+    gtk_widget_set_visible(player_bar_, TRUE);
+  }
+
   if (toolbar_view_) {
     adw_toolbar_view_set_reveal_top_bars(toolbar_view_, TRUE);
     adw_toolbar_view_set_extend_content_to_top_edge(toolbar_view_, FALSE);
@@ -2588,23 +2761,35 @@ void MainWindow::cancel_karaoke_cursor_hide() {
 }
 
 void MainWindow::ensure_beat_stage_timer() {
-  if (beat_stage_timer_id_ || !ui_alive_) {
+  if (beat_stage_timer_id_ || !ui_alive_ || !beat_stage_ ||
+      !GTK_IS_WIDGET(beat_stage_->widget())) {
     return;
   }
-  beat_stage_timer_id_ = g_timeout_add(
-      16, +[](gpointer self) -> gboolean {
-        return static_cast<MainWindow*>(self)->on_beat_stage_tick()
+  // Frame clock, not a fixed timeout: syncs to the display, pauses while the
+  // stage is unmapped or the window is minimized, and cannot outlive the
+  // widget it is attached to.
+  beat_stage_last_frame_us_ = 0;
+  beat_stage_step_acc_ = 0.0;
+  beat_stage_timer_id_ = gtk_widget_add_tick_callback(
+      beat_stage_->widget(),
+      +[](GtkWidget*, GdkFrameClock* clock, gpointer self) -> gboolean {
+        return static_cast<MainWindow*>(self)->on_beat_stage_tick(
+                   gdk_frame_clock_get_frame_time(clock))
                    ? G_SOURCE_CONTINUE
                    : G_SOURCE_REMOVE;
       },
-      this);
+      this, nullptr);
 }
 
 void MainWindow::stop_beat_stage_timer() {
   if (!beat_stage_timer_id_) {
     return;
   }
-  g_source_remove(beat_stage_timer_id_);
+  // BeatStage keeps a ref on its widget, so it is valid until detach().
+  if (beat_stage_ && GTK_IS_WIDGET(beat_stage_->widget())) {
+    gtk_widget_remove_tick_callback(beat_stage_->widget(),
+                                    beat_stage_timer_id_);
+  }
   beat_stage_timer_id_ = 0;
 }
 
@@ -2614,15 +2799,36 @@ void MainWindow::sync_beat_stage_active() {
   }
   const bool should_run = beat_stage_should_run();
   beat_stage_->set_active(should_run);
-  if (should_run) {
+  // Paused or stopped while the stage is on screen: the disco ball.
+  beat_stage_->set_idle_scene(beat_stage_visible() && !should_run);
+  if (should_run || beat_stage_->idle_scene_running()) {
     ensure_beat_stage_timer();
   }
 }
 
-bool MainWindow::on_beat_stage_tick() {
+bool MainWindow::on_beat_stage_tick(gint64 frame_time_us) {
   if (!ui_alive_ || !beat_stage_) {
     beat_stage_timer_id_ = 0;
     return false;
+  }
+
+  // Accumulate real time and step the simulation in fixed units. A long gap
+  // (stage was hidden, window minimized) restarts the clock instead of
+  // replaying seconds of animation in one frame.
+  constexpr double kStep = BeatStage::kStepSeconds;
+  constexpr gint64 kMaxGapUs = 250000;
+  constexpr int kMaxStepsPerFrame = 4;
+  gint64 gap_us = static_cast<gint64>(kStep * 1e6);
+  if (beat_stage_last_frame_us_ > 0) {
+    const gint64 real_gap = frame_time_us - beat_stage_last_frame_us_;
+    if (real_gap >= 0 && real_gap <= kMaxGapUs) {
+      gap_us = real_gap;
+    }
+  }
+  beat_stage_last_frame_us_ = frame_time_us;
+  beat_stage_step_acc_ += static_cast<double>(gap_us) / 1e6;
+  if (beat_stage_step_acc_ < kStep) {
+    return true;  // high-refresh display: nothing to advance this frame
   }
 
   const bool should_run = beat_stage_should_run();
@@ -2635,7 +2841,17 @@ bool MainWindow::on_beat_stage_tick() {
     beat_stage_->set_active(false);
   }
 
-  const bool keep_going = beat_stage_->tick();
+  bool keep_going = true;
+  int steps = 0;
+  while (keep_going && beat_stage_step_acc_ >= kStep &&
+         steps < kMaxStepsPerFrame) {
+    beat_stage_step_acc_ -= kStep;
+    ++steps;
+    keep_going = beat_stage_->tick();
+  }
+  if (beat_stage_step_acc_ >= kStep) {
+    beat_stage_step_acc_ = 0.0;  // too far behind; drop the backlog
+  }
   if (!keep_going) {
     beat_stage_timer_id_ = 0;
   }
@@ -2647,8 +2863,37 @@ void MainWindow::set_minimal_player(bool minimal) {
     return;
   }
   const bool changed = minimal_player_ != minimal;
+  if (minimal && karaoke_fullscreen_) {
+    leave_karaoke_fullscreen();
+  }
   minimal_player_ = minimal;
   config_.minimal_player = minimal;
+
+  // Mini mode: close and minimize only, and no way into fullscreen.
+  if (header_bar_) {
+    if (minimal) {
+      const std::string layout = decoration_layout_without_maximize();
+      adw_header_bar_set_decoration_layout(header_bar_, layout.c_str());
+    } else {
+      adw_header_bar_set_decoration_layout(header_bar_, nullptr);
+    }
+  }
+  if (GTK_IS_BUTTON(karaoke_button_)) {
+    gtk_widget_set_visible(GTK_WIDGET(karaoke_button_), !minimal);
+  }
+  bool was_maximized = false;
+  if (minimal && GTK_IS_WINDOW(window_)) {
+    if (gtk_window_is_maximized(GTK_WINDOW(window_))) {
+      was_maximized = true;
+      if (changed) {
+        maximize_after_minimal_ = true;
+      }
+      gtk_window_unmaximize(GTK_WINDOW(window_));
+    }
+    if (gtk_window_is_fullscreen(GTK_WINDOW(window_))) {
+      gtk_window_unfullscreen(GTK_WINDOW(window_));
+    }
+  }
 
   updating_minimal_ui_ = true;
   if (GTK_IS_TOGGLE_BUTTON(minimal_button_)) {
@@ -2716,7 +2961,9 @@ void MainWindow::set_minimal_player(bool minimal) {
   }
 
   if (minimal) {
-    if (changed && gtk_widget_get_mapped(GTK_WIDGET(window_))) {
+    // A maximized size is not the size to come back to.
+    if (changed && !was_maximized &&
+        gtk_widget_get_mapped(GTK_WIDGET(window_))) {
       const int width = gtk_widget_get_width(GTK_WIDGET(window_));
       const int height = gtk_widget_get_height(GTK_WIDGET(window_));
       if (width > 1 && height > 1) {
@@ -2750,6 +2997,10 @@ void MainWindow::set_minimal_player(bool minimal) {
   } else if (changed) {
     gtk_window_set_default_size(GTK_WINDOW(window_), normal_window_width_,
                                 normal_window_height_);
+    if (maximize_after_minimal_) {
+      maximize_after_minimal_ = false;
+      gtk_window_maximize(GTK_WINDOW(window_));
+    }
   }
 }
 

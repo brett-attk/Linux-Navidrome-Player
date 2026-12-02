@@ -25,7 +25,10 @@ jobs:
             libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-good \
             libsoup-3.0-dev \
-            nlohmann-json3-dev
+            libepoxy-dev \
+            nlohmann-json3-dev \
+            xvfb \
+            libgl1-mesa-dri
 
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -35,3 +38,73 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-good \
+            libsoup-3.0-dev \
+            libepoxy-dev \
+            nlohmann-json3-dev \
+            xvfb \
+            libgl1-mesa-dri
+
+      - name: Configure (ASan + UBSan)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DRADIO_SANITIZE=ON
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        # GLib/GStreamer keep process-lifetime allocations; leak reports are noise.
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: ctest --test-dir build --output-on-failure
+
+  coverage:
+    # Unit + UI tests in an instrumented build; fails if coverage drops.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-good \
+            libsoup-3.0-dev \
+            libepoxy-dev \
+            nlohmann-json3-dev \
+            xvfb \
+            libgl1-mesa-dri
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DRADIO_COVERAGE=ON
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Coverage
+        run: python3 scripts/coverage.py build --min 78 --min-ui 78

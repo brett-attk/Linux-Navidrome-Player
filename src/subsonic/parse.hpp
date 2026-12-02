@@ -16,6 +16,11 @@ Album parse_album(const nlohmann::json& j);
 Artist parse_artist(const nlohmann::json& j);
 std::optional<ClientError> parse_api_error(const nlohmann::json& root);
 
+// `j[key]` for read-only JSON from the server. nlohmann's const operator[]
+// asserts (aborts the app) on a missing key; this returns null instead, and
+// null for anything that is not an object.
+const nlohmann::json& child(const nlohmann::json& j, const char* key);
+
 // Subsonic sometimes returns one object and sometimes an array for the same field.
 template <typename T, typename ParseFn>
 std::vector<T> parse_array_or_object(const nlohmann::json& node,

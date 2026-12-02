@@ -1,4 +1,5 @@
 #include "app_icon.hpp"
+#include "audio/player.hpp"
 #include "cache/cover_cache.hpp"
 #include "ui/main_window.hpp"
 #include "util/log.hpp"
@@ -20,6 +21,11 @@ void on_activate(GApplication* app, gpointer) {
   radio::register_app_icon_theme();
   // GApplication may emit "activate" more than once (e.g. re-launch); reuse window.
   if (!g_window) {
+    // First activation runs only in the primary instance (a second launch
+    // just activates this one), before anything has played here.
+    const char* prgname = g_get_prgname();
+    radio::audio::purge_stale_download_buffers(
+        g_get_user_cache_dir(), prgname != nullptr ? prgname : "");
     radio::util::log_info(
         "app", std::string{"creating main window opengl_home_fx="} +
                    (g_opengl_home_fx ? "true" : "false"));

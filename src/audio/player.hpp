@@ -3,6 +3,7 @@
 #include "audio/eq_settings.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -43,6 +44,14 @@ struct BufferingSettings {
 };
 
 // Thin C++ wrapper around GStreamer playbin + equalizer-10bands.
+// playbin's progressive download (kPlayFlagDownload) buffers each stream in
+// "<dir>/<prefix>-XXXXXX" (dir = user cache dir, prefix = program name) and
+// deletes it when the track ends. A killed or crashed app leaves the file
+// behind, one whole track each. Removes such leftovers; returns how many.
+// Call once at startup, before this process plays anything.
+std::size_t purge_stale_download_buffers(const std::string& dir,
+                                         const std::string& prefix);
+
 // Spectrum analysis runs on a leaky side-chain so it cannot block playback.
 class Player {
  public:

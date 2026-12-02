@@ -61,6 +61,14 @@ class LyricsService {
     unsigned generation = 0;
     std::string interested_song_id;
     std::atomic<bool> alive{true};
+    // Cancelled by ~LyricsService so the join does not wait out an LRCLIB
+    // request (20 s timeout).
+    GCancellable* cancel = g_cancellable_new();
+
+    SharedState() = default;
+    SharedState(const SharedState&) = delete;
+    SharedState& operator=(const SharedState&) = delete;
+    ~SharedState() { g_clear_object(&cancel); }
   };
 
  private:

@@ -1,5 +1,6 @@
 # Build trees
 /build/
+/build-*/
 /cmake-build-*/
 /out/
 /compile_commands.json
@@ -41,3 +42,6 @@ Thumbs.db
 .env.*
 *.pem
 *.key
+
+# Python
+__pycache__/

@@ -65,18 +65,27 @@ Artist parse_artist(const nlohmann::json& j) {
   return a;
 }
 
+const nlohmann::json& child(const nlohmann::json& j, const char* key) {
+  static const nlohmann::json kNull;
+  if (!j.is_object()) {
+    return kNull;
+  }
+  const auto it = j.find(key);
+  return it == j.end() ? kNull : *it;
+}
+
 std::optional<ClientError> parse_api_error(const nlohmann::json& root) {
   if (!root.contains("subsonic-response")) {
     return ClientError{"Invalid Subsonic response", -1};
   }
-  const auto& resp = root["subsonic-response"];
+  const auto& resp = child(root, "subsonic-response");
   if (resp.value("status", "") == "ok") {
     return std::nullopt;
   }
   ClientError err;
   if (resp.contains("error")) {
-    err.code = resp["error"].value("code", 0);
-    err.message = resp["error"].value("message", "Unknown API error");
+    err.code = child(resp, "error").value("code", 0);
+    err.message = child(resp, "error").value("message", "Unknown API error");
   } else {
     err.message = "Subsonic request failed";
   }

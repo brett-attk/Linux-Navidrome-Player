@@ -64,6 +64,21 @@ std::string soup_error_message(GError* error) {
   return "Network request failed";
 }
 
+// Transport succeeded but the server (or a proxy in front of it) answered
+// with an HTTP error. Subsonic itself reports API errors with 200 + JSON.
+bool http_status_failed(guint status) {
+  return status != 0 && (status < 200 || status >= 300);
+}
+
+ClientError http_status_error(guint status) {
+  const char* phrase = soup_status_get_phrase(status);
+  std::string message = "Server returned HTTP " + std::to_string(status);
+  if (phrase != nullptr && *phrase != '\0') {
+    message += std::string{" "} + phrase;
+  }
+  return ClientError{message, static_cast<int>(status)};
+}
+
 // Redacted request summary for logs (never includes auth query params).
 std::string describe_api_request(const std::string& url) {
   const auto rest = url.find("/rest/");
@@ -224,9 +239,9 @@ void Client::request_text(const std::string& url, JsonHandler handler) {
       +[](GObject* source, GAsyncResult* result, gpointer user_data) {
         // unique_ptr deletes Payload when this scope exits (success or return).
         std::unique_ptr<Payload> payload(static_cast<Payload*>(user_data));
-        if (payload->msg) {
-          g_object_unref(payload->msg);
-        }
+        // Our ref keeps the message (and its status) valid for this scope.
+        std::unique_ptr<SoupMessage, decltype(&g_object_unref)> msg_ref(
+            payload->msg, &g_object_unref);
         if (!payload->alive || !payload->alive->load()) {
           return;
         }
@@ -249,6 +264,10 @@ void Client::request_text(const std::string& url, JsonHandler handler) {
             body.assign(data, size);
           }
           g_bytes_unref(bytes);
+        }
+        if (!err && http_status_failed(status)) {
+          err = http_status_error(status);
+          body.clear();
         }
         if (!err && body.empty()) {
           err = ClientError{"Empty response from server"};
@@ -302,9 +321,9 @@ void Client::request_bytes(const std::string& url, BytesCb handler) {
       static_cast<SoupSession*>(session_), msg, G_PRIORITY_DEFAULT, nullptr,
       +[](GObject* source, GAsyncResult* result, gpointer user_data) {
         std::unique_ptr<Payload> payload(static_cast<Payload*>(user_data));
-        if (payload->msg) {
-          g_object_unref(payload->msg);
-        }
+        // Our ref keeps the message (and its status) valid for this scope.
+        std::unique_ptr<SoupMessage, decltype(&g_object_unref)> msg_ref(
+            payload->msg, &g_object_unref);
         if (!payload->alive || !payload->alive->load()) {
           return;
         }
@@ -327,6 +346,11 @@ void Client::request_bytes(const std::string& url, BytesCb handler) {
             out.assign(data, data + size);
           }
           g_bytes_unref(bytes);
+        }
+        if (!err && http_status_failed(status)) {
+          // An HTML error page is not a cover image.
+          err = http_status_error(status);
+          out.clear();
         }
         if (!err && out.empty()) {
           err = ClientError{"Empty cover response"};
@@ -394,14 +418,14 @@ void Client::get_artists(ArtistsCb cb) {
             return;
           }
           std::vector<Artist> artists;
-          const auto& index = root["subsonic-response"]["artists"]["index"];
+          const auto& index = child(child(child(root, "subsonic-response"), "artists"), "index");
           if (index.is_array()) {
             for (const auto& letter : index) {
               if (!letter.contains("artist")) {
                 continue;
               }
               auto batch =
-                  parse_array_or_object<Artist>(letter["artist"], parse_artist);
+                  parse_array_or_object<Artist>(child(letter, "artist"), parse_artist);
               artists.insert(artists.end(), batch.begin(), batch.end());
             }
           }
@@ -440,9 +464,9 @@ void Client::get_artist_albums(const std::string& artist_id, AlbumsCb cb) {
             return;
           }
           std::vector<Album> albums;
-          const auto& artist = root["subsonic-response"]["artist"];
+          const auto& artist = child(child(root, "subsonic-response"), "artist");
           if (artist.contains("album")) {
-            albums = parse_array_or_object<Album>(artist["album"], parse_album);
+            albums = parse_array_or_object<Album>(child(artist, "album"), parse_album);
           }
           util::invoke_nothrow(cb, std::move(albums), std::nullopt);
         } catch (const std::exception& ex) {
@@ -485,9 +509,9 @@ void Client::get_album_list(const std::string& type, int size, int offset,
             return;
           }
           std::vector<Album> albums;
-          const auto& list = root["subsonic-response"]["albumList2"];
+          const auto& list = child(child(root, "subsonic-response"), "albumList2");
           if (list.contains("album")) {
-            albums = parse_array_or_object<Album>(list["album"], parse_album);
+            albums = parse_array_or_object<Album>(child(list, "album"), parse_album);
           }
           util::invoke_nothrow(cb, std::move(albums), std::nullopt);
         } catch (const std::exception& ex) {
@@ -524,9 +548,9 @@ void Client::get_album_songs(const std::string& album_id, SongsCb cb) {
             return;
           }
           std::vector<Song> songs;
-          const auto& album = root["subsonic-response"]["album"];
+          const auto& album = child(child(root, "subsonic-response"), "album");
           if (album.contains("song")) {
-            songs = parse_array_or_object<Song>(album["song"], parse_song);
+            songs = parse_array_or_object<Song>(child(album, "song"), parse_song);
           }
           util::invoke_nothrow(cb, std::move(songs), std::nullopt);
         } catch (const std::exception& ex) {
@@ -563,18 +587,18 @@ void Client::get_starred(StarredCb cb) {
             return;
           }
           Starred starred;
-          const auto& node = root["subsonic-response"]["starred2"];
+          const auto& node = child(child(root, "subsonic-response"), "starred2");
           if (node.contains("artist")) {
             starred.artists =
-                parse_array_or_object<Artist>(node["artist"], parse_artist);
+                parse_array_or_object<Artist>(child(node, "artist"), parse_artist);
           }
           if (node.contains("album")) {
             starred.albums =
-                parse_array_or_object<Album>(node["album"], parse_album);
+                parse_array_or_object<Album>(child(node, "album"), parse_album);
           }
           if (node.contains("song")) {
             starred.songs =
-                parse_array_or_object<Song>(node["song"], parse_song);
+                parse_array_or_object<Song>(child(node, "song"), parse_song);
           }
           util::invoke_nothrow(cb, std::move(starred), std::nullopt);
         } catch (const std::exception& ex) {
@@ -612,9 +636,9 @@ void Client::get_random_songs(int size, SongsCb cb) {
             return;
           }
           std::vector<Song> songs;
-          const auto& random = root["subsonic-response"]["randomSongs"];
+          const auto& random = child(child(root, "subsonic-response"), "randomSongs");
           if (random.contains("song")) {
-            songs = parse_array_or_object<Song>(random["song"], parse_song);
+            songs = parse_array_or_object<Song>(child(random, "song"), parse_song);
           }
           util::invoke_nothrow(cb, std::move(songs), std::nullopt);
         } catch (const std::exception& ex) {

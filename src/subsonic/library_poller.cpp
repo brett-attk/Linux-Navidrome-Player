@@ -63,8 +63,9 @@ std::string soup_error_message(GError* error) {
   return "Network request failed";
 }
 
-bool http_get_text(SoupSession* session, const std::string& url,
-                   std::string& body_out, std::string& error_out) {
+bool http_get_text(SoupSession* session, GCancellable* cancel,
+                   const std::string& url, std::string& body_out,
+                   std::string& error_out) {
   body_out.clear();
   error_out.clear();
   if (!session || url.empty()) {
@@ -80,7 +81,7 @@ bool http_get_text(SoupSession* session, const std::string& url,
 
   GError* error = nullptr;
   GBytes* bytes =
-      soup_session_send_and_read(session, msg, nullptr, &error);
+      soup_session_send_and_read(session, msg, cancel, &error);
   g_object_unref(msg);
 
   if (error != nullptr) {
@@ -142,14 +143,14 @@ bool parse_artists_response(const std::string& body, std::vector<Artist>& out,
       error_out = err->message;
       return false;
     }
-    const auto& index = root["subsonic-response"]["artists"]["index"];
+    const auto& index = child(child(child(root, "subsonic-response"), "artists"), "index");
     if (index.is_array()) {
       for (const auto& letter : index) {
         if (!letter.contains("artist")) {
           continue;
         }
         auto batch =
-            parse_array_or_object<Artist>(letter["artist"], parse_artist);
+            parse_array_or_object<Artist>(child(letter, "artist"), parse_artist);
         out.insert(out.end(), batch.begin(), batch.end());
       }
     }
@@ -173,9 +174,9 @@ bool parse_album_list_response(const std::string& body,
       error_out = err->message;
       return false;
     }
-    const auto& list = root["subsonic-response"]["albumList2"];
+    const auto& list = child(child(root, "subsonic-response"), "albumList2");
     if (list.contains("album")) {
-      out = parse_array_or_object<Album>(list["album"], parse_album);
+      out = parse_array_or_object<Album>(child(list, "album"), parse_album);
     }
     return true;
   } catch (const std::exception& ex) {
@@ -197,15 +198,15 @@ bool parse_starred_response(const std::string& body, Starred& out,
       error_out = err->message;
       return false;
     }
-    const auto& node = root["subsonic-response"]["starred2"];
+    const auto& node = child(child(root, "subsonic-response"), "starred2");
     if (node.contains("artist")) {
-      out.artists = parse_array_or_object<Artist>(node["artist"], parse_artist);
+      out.artists = parse_array_or_object<Artist>(child(node, "artist"), parse_artist);
     }
     if (node.contains("album")) {
-      out.albums = parse_array_or_object<Album>(node["album"], parse_album);
+      out.albums = parse_array_or_object<Album>(child(node, "album"), parse_album);
     }
     if (node.contains("song")) {
-      out.songs = parse_array_or_object<Song>(node["song"], parse_song);
+      out.songs = parse_array_or_object<Song>(child(node, "song"), parse_song);
     }
     return true;
   } catch (const std::exception& ex) {
@@ -228,9 +229,9 @@ bool parse_random_songs_response(const std::string& body,
       error_out = err->message;
       return false;
     }
-    const auto& random = root["subsonic-response"]["randomSongs"];
+    const auto& random = child(child(root, "subsonic-response"), "randomSongs");
     if (random.contains("song")) {
-      out = parse_array_or_object<Song>(random["song"], parse_song);
+      out = parse_array_or_object<Song>(child(random, "song"), parse_song);
     }
     return true;
   } catch (const std::exception& ex) {
@@ -328,6 +329,8 @@ void LibraryPoller::start() {
     return;
   }
   stop_ = false;
+  g_clear_object(&cancel_);
+  cancel_ = g_cancellable_new();
   worker_ = std::thread([this] { thread_main(); });
 }
 
@@ -336,11 +339,17 @@ void LibraryPoller::stop() {
     std::lock_guard<std::mutex> lock(mu_);
     stop_ = true;
     sync_requested_ = false;
+    if (cancel_ != nullptr) {
+      // Thread-safe: aborts the worker's blocking request right away.
+      g_cancellable_cancel(cancel_);
+    }
     cv_.notify_all();
   }
   if (worker_.joinable()) {
     worker_.join();
   }
+  std::lock_guard<std::mutex> lock(mu_);
+  g_clear_object(&cancel_);
 }
 
 void LibraryPoller::request_sync() {
@@ -354,6 +363,7 @@ void LibraryPoller::thread_main() {
   while (true) {
     Credentials creds;
     UpdateCb cb;
+    GCancellable* cancel = nullptr;
     {
       std::unique_lock<std::mutex> lock(mu_);
       if (stop_) {
@@ -374,19 +384,31 @@ void LibraryPoller::thread_main() {
       sync_requested_ = false;
       creds = creds_;
       cb = update_cb_;
+      if (cancel_ != nullptr) {
+        cancel = G_CANCELLABLE(g_object_ref(cancel_));
+      }
     }
 
     if (creds.base_url.empty() || creds.username.empty() || !cb) {
+      g_clear_object(&cancel);
       continue;
     }
     if (syncing_.exchange(true)) {
+      g_clear_object(&cancel);
       continue;
     }
 
     const auto started = std::chrono::steady_clock::now();
     util::log_info("library", "sync start");
-    LibrarySnapshot snapshot = fetch_snapshot(creds);
+    LibrarySnapshot snapshot = fetch_snapshot(creds, cancel);
     syncing_.store(false);
+    const bool cancelled =
+        cancel != nullptr && g_cancellable_is_cancelled(cancel);
+    g_clear_object(&cancel);
+    if (cancelled) {
+      util::log_info("library", "sync cancelled (stopping)");
+      return;
+    }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - started)
                         .count();
@@ -420,7 +442,8 @@ void LibraryPoller::thread_main() {
   }
 }
 
-LibrarySnapshot LibraryPoller::fetch_snapshot(const Credentials& creds) const {
+LibrarySnapshot LibraryPoller::fetch_snapshot(const Credentials& creds,
+                                              GCancellable* cancel) const {
   LibrarySnapshot snapshot;
 
   // Dedicated session: never shares the UI client's connections or abort().
@@ -443,13 +466,13 @@ LibrarySnapshot LibraryPoller::fetch_snapshot(const Credentials& creds) const {
         {{"type", type},
          {"size", std::to_string(size)},
          {"offset", "0"}});
-    return http_get_text(session, url, body, error) &&
+    return http_get_text(session, cancel, url, body, error) &&
            parse_album_list_response(body, out, error);
   };
 
   const std::string artists_url = build_token_api_url(
       creds.base_url, creds.username, creds.password, "getArtists");
-  if (!http_get_text(session, artists_url, body, error) ||
+  if (!http_get_text(session, cancel, artists_url, body, error) ||
       !parse_artists_response(body, snapshot.artists, error)) {
     snapshot.error = error.empty() ? "Artist sync failed" : error;
     g_object_unref(session);
@@ -468,7 +491,7 @@ LibrarySnapshot LibraryPoller::fetch_snapshot(const Credentials& creds) const {
 
   const std::string starred_url = build_token_api_url(
       creds.base_url, creds.username, creds.password, "getStarred2");
-  if (!http_get_text(session, starred_url, body, error) ||
+  if (!http_get_text(session, cancel, starred_url, body, error) ||
       !parse_starred_response(body, snapshot.home_starred, error)) {
     snapshot.error = error.empty() ? "Starred sync failed" : error;
     g_object_unref(session);
@@ -481,7 +504,7 @@ LibrarySnapshot LibraryPoller::fetch_snapshot(const Credentials& creds) const {
   const std::string random_url = build_token_api_url(
       creds.base_url, creds.username, creds.password, "getRandomSongs",
       {{"size", "20"}});
-  if (!http_get_text(session, random_url, body, error) ||
+  if (!http_get_text(session, cancel, random_url, body, error) ||
       !parse_random_songs_response(body, snapshot.home_random_songs, error)) {
     snapshot.error = error.empty() ? "Discover sync failed" : error;
     g_object_unref(session);

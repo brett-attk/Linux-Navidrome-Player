@@ -1,4 +1,5 @@
 #include "minitest.hpp"
+#include "test_helpers.hpp"
 
 #include "lyrics/store.hpp"
 
@@ -8,7 +9,7 @@ namespace fs = std::filesystem;
 
 TEST(LyricsStore, roundtrip_and_reject) {
   const auto dir =
-      fs::temp_directory_path() / "radio-player-lyrics-store-test";
+      make_temp_dir("radio-player-lyrics-store-test");
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);

@@ -2,6 +2,8 @@
 
 #include "subsonic/models.hpp"
 
+#include <gio/gio.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -49,6 +51,9 @@ class LibraryPoller {
   void set_update_callback(UpdateCb cb);
 
   void start();
+  // Stops the worker and waits for it. An in-flight sync is cancelled, so
+  // this returns promptly even when the server is slow (UI thread calls it
+  // while closing the window).
   void stop();
   // Wake the worker to sync soon (still off the UI thread).
   void request_sync();
@@ -61,7 +66,8 @@ class LibraryPoller {
   };
 
   void thread_main();
-  LibrarySnapshot fetch_snapshot(const Credentials& creds) const;
+  LibrarySnapshot fetch_snapshot(const Credentials& creds,
+                                 GCancellable* cancel) const;
 
   mutable std::mutex mu_;
   std::condition_variable cv_;
@@ -72,6 +78,8 @@ class LibraryPoller {
   bool stop_ = true;
   bool sync_requested_ = false;
   std::thread worker_;
+  // Cancelled by stop(); one per start()..stop() run. Guarded by mu_.
+  GCancellable* cancel_ = nullptr;
   std::atomic<bool> syncing_{false};
 };
 

@@ -29,6 +29,8 @@ namespace radio::ui {
 // timers). Before touching widgets they must check `ui_alive_`, which becomes
 // false in on_ui_destroyed().
 class MainWindow {
+  friend struct MainWindowTestAccess;  // tests/ui only
+
  public:
   // `explicit` prevents accidental MainWindow window = app; conversions.
   // opengl_home_fx enables the GtkGLArea beat-stage path (CLI --opengl-home-fx).
@@ -81,6 +83,8 @@ class MainWindow {
   void leave_karaoke_fullscreen();
   void reveal_karaoke_cursor();
   void cancel_karaoke_cursor_hide();
+  // Stage on screen: Home column (not mini mode) or karaoke fullscreen.
+  bool beat_stage_visible() const;
   bool beat_stage_should_run() const;
   void on_lyrics_ready(const lyrics::LyricsDocument& doc,
                        const std::vector<lyrics::LyricsSourceOption>& sources);
@@ -95,7 +99,9 @@ class MainWindow {
   void set_minimal_player(bool minimal);
   void ensure_beat_stage_timer();
   void stop_beat_stage_timer();
-  bool on_beat_stage_tick();
+  // Frame-clock tick on the beat stage widget; steps the simulation at a
+  // fixed rate whatever the display refresh rate.
+  bool on_beat_stage_tick(gint64 frame_time_us);
   void sync_beat_stage_active();
   void install_shortcuts();
   bool on_key_pressed(guint keyval, GdkModifierType state);
@@ -104,6 +110,7 @@ class MainWindow {
                                      const subsonic::Annotations& annotations);
   void refresh_content_song_rows(const std::string& song_id);
   void set_status(const std::string& text, unsigned clear_after_seconds = 3);
+  void set_server_connected(bool connected);
   void set_now_playing(const subsonic::Song& song);
   void load_cover(const std::string& cover_id);
   void load_tile_cover(GtkImage* image, const std::string& cover_id);
@@ -128,6 +135,8 @@ class MainWindow {
   AdwApplication* app_ = nullptr;
   AdwApplicationWindow* window_ = nullptr;
   AdwToolbarView* toolbar_view_ = nullptr;
+  // Main title bar; mini mode drops its maximize button.
+  AdwHeaderBar* header_bar_ = nullptr;
   GtkWidget* shell_ = nullptr;        // horizontal: main app | lyrics panel
   GtkWidget* lyrics_slot_ = nullptr;  // right column, 10px gap via margin
   GtkWidget* browse_paned_ = nullptr;
@@ -141,6 +150,7 @@ class MainWindow {
   GtkLabel* content_title_ = nullptr;
   GtkLabel* song_detail_label_ = nullptr;
   GtkLabel* status_label_ = nullptr;
+  GtkWidget* server_dot_ = nullptr;  // green when the server answered ping
   GtkBox* home_sections_ = nullptr;
   GtkToggleButton* home_btn_ = nullptr;
   GtkToggleButton* artists_btn_ = nullptr;
@@ -205,10 +215,25 @@ class MainWindow {
   bool lyrics_drawer_hidden_for_karaoke_ = false;
   bool karaoke_cursor_hidden_ = false;
   unsigned karaoke_cursor_hide_id_ = 0;
+  unsigned karaoke_layout_log_id_ = 0;
+  // Paned split to restore after fullscreen. Karaoke expands the Home stage
+  // in place; moving it would destroy the OpenGL context.
+  int karaoke_paned_pos_ = 0;
+  // Extra ref while the library pane is detached from the paned.
+  bool karaoke_detached_library_ = false;
   NavPage current_nav_ = NavPage::Home;
+  // Window was maximized when mini mode began; maximize again on leaving.
+  bool maximize_after_minimal_ = false;
   int normal_window_width_ = 1100;
   int normal_window_height_ = 720;
+  // gtk_widget_add_tick_callback id on beat_stage_->widget().
   unsigned beat_stage_timer_id_ = 0;
+  // Strong ref on the window content (shell_). Window disposal frees child
+  // widgets before "destroy" is emitted; this keeps every widget pointer the
+  // teardown in on_ui_destroyed() touches valid until it is done.
+  GtkWidget* content_ref_ = nullptr;
+  gint64 beat_stage_last_frame_us_ = 0;
+  double beat_stage_step_acc_ = 0.0;
   std::unique_ptr<BeatStage> beat_stage_;
   std::string current_song_id_;
   // Home loads several endpoints in parallel. `home_loads_pending_` counts
@@ -217,6 +242,8 @@ class MainWindow {
   int home_loads_pending_ = 0;
   int home_generation_ = 0;
   unsigned artists_load_generation_ = 0;
+  // Bumped per connect_with(); a ping reply from an earlier connect is stale.
+  unsigned connect_generation_ = 0;
   unsigned status_clear_id_ = 0;   // g_timeout source id (0 = none)
   unsigned session_save_id_ = 0;
   unsigned lyrics_pulse_id_ = 0;   // clears pulse class after a few seconds
