@@ -132,6 +132,9 @@ int main(int, char** argv) {
   g_setenv("RADIO_AUDIO_SINK", "fakesink", TRUE);
   g_setenv("GSETTINGS_BACKEND", "memory", TRUE);
   g_setenv("NO_AT_BRIDGE", "1", TRUE);
+  // CI runners have no accessibility bus; GTK 4 warns about it on the first
+  // window, and the tests treat any GTK warning as a failure.
+  g_setenv("GTK_A11Y", "none", TRUE);
   radio::util::log_init_for_test((home / "ui-tests.log").string());
 
   if (!gtk_init_check()) {
