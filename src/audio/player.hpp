@@ -120,6 +120,9 @@ class Player {
   State state_ = State::Stopped;
   double volume_ = 0.8;
   std::int64_t pending_seek_ns_ = -1;
+  // Last length the pipeline reported for the current track; covers brief
+  // query failures during state changes. Reset by play_uri() and stop().
+  mutable std::int64_t known_duration_ns_ = 0;
   // Pipeline paused to refill network buffers while app state stays Playing.
   bool buffering_paused_ = false;
   bool destroying_ = false;

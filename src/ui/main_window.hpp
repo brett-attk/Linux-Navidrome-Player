@@ -33,8 +33,9 @@ class MainWindow {
 
  public:
   // `explicit` prevents accidental MainWindow window = app; conversions.
-  // opengl_home_fx enables the GtkGLArea beat-stage path (CLI --opengl-home-fx).
-  explicit MainWindow(AdwApplication* app, bool opengl_home_fx = false);
+  // opengl_home_fx enables the GtkGLArea beat-stage path (on by default; CLI
+  // --no-opengl-home-fx turns it off). It falls back to Cairo on GL failure.
+  explicit MainWindow(AdwApplication* app, bool opengl_home_fx = true);
   ~MainWindow();
   void present();
 

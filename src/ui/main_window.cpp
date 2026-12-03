@@ -445,7 +445,7 @@ void MainWindow::build_ui() {
   });
   if (opengl_home_fx_) {
     util::log_info("ui",
-                   "enabling OpenGL Home beat visuals (--opengl-home-fx) "
+                   "enabling OpenGL Home beat visuals (default) "
                    "log_path=" +
                        util::log_path());
     if (beat_stage_->set_use_opengl(true)) {
@@ -461,8 +461,7 @@ void MainWindow::build_ui() {
               util::log_path());
     }
   } else {
-    util::log_info("ui", "Home beat visuals using Cairo (pass --opengl-home-fx "
-                         "for shaded GL pipeline)");
+    util::log_info("ui", "Home beat visuals using Cairo (--no-opengl-home-fx)");
   }
   gtk_stack_add_named(browse_stack_, beat_stage_->widget(), "home");
 

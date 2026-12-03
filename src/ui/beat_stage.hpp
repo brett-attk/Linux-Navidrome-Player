@@ -17,9 +17,10 @@ namespace radio::ui {
 // Home-sidebar beat playground: randomly cycles visual effects that punch to
 // the music and shift color while a song is playing.
 //
-// Cairo is the default renderer. When OpenGL is enabled (--opengl-home-fx), a
+// The app enables OpenGL by default (--no-opengl-home-fx turns it off): a
 // GtkGLArea path draws the same simulation with shaded backdrop, soft glow
-// sprites, and additive ribbon strokes.
+// sprites, and additive ribbon strokes. A fresh stage starts on Cairo, and it
+// falls back to Cairo whenever GL is unsupported or fails.
 class BeatStage {
  public:
   // Simulation step. tick() advances exactly this much time; callers driving

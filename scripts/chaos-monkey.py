@@ -115,8 +115,8 @@ class Session:
         self.stdout_path = out_dir / f"session-{generation}.out"
         self.stderr_path = out_dir / f"session-{generation}.err"
         cmd = [str(binary)]
-        if opengl:
-            cmd.append("--opengl-home-fx")
+        if not opengl:
+            cmd.append("--no-opengl-home-fx")
         self.stdout_handle = self.stdout_path.open("w")
         self.stderr_handle = self.stderr_path.open("w")
         self.proc = subprocess.Popen(
@@ -531,7 +531,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-opengl",
         action="store_true",
-        help="Launch without --opengl-home-fx.",
+        help="Launch with --no-opengl-home-fx (Cairo visuals).",
     )
     parser.add_argument(
         "--keep-session",

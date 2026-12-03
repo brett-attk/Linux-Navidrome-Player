@@ -1,4 +1,4 @@
-// BeatStage OpenGL renderer (--opengl-home-fx): GtkGLArea lifecycle,
+// BeatStage OpenGL renderer (default; --no-opengl-home-fx disables): GtkGLArea lifecycle,
 // shaders, batching and per-effect geometry.
 #include "ui/beat_stage.hpp"
 

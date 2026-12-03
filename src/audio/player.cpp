@@ -543,6 +543,7 @@ void Player::play_uri(const std::string& uri, std::int64_t start_position_ns) {
 
   buffering_paused_ = false;
   pending_seek_ns_ = start_position_ns;
+  known_duration_ns_ = 0;  // a new track; never report the old length
   // Never log the URI — Subsonic stream URLs embed auth tokens.
   util::log_info("playback",
                  "play_uri start_ns=" + std::to_string(start_position_ns) +
@@ -593,6 +594,7 @@ void Player::stop() {
   }
   buffering_paused_ = false;
   pending_seek_ns_ = -1;
+  known_duration_ns_ = 0;
   gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_NULL);
   set_state(State::Stopped);
 }
@@ -642,10 +644,10 @@ void Player::seek(double fraction) {
     return;
   }
   fraction = std::clamp(fraction, 0.0, 1.0);
-  gint64 dur = 0;
-  if (!gst_element_query_duration(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
-                                  &dur) ||
-      dur <= 0) {
+  // duration_ns() keeps the last known length, so a seek made while the
+  // pipeline is mid state change (e.g. right after pause) is not dropped.
+  const std::int64_t dur = duration_ns();
+  if (dur <= 0) {
     return;
   }
   seek_ns(static_cast<std::int64_t>(fraction * static_cast<double>(dur)));
@@ -777,11 +779,15 @@ std::int64_t Player::duration_ns() const {
     return 0;
   }
   gint64 dur = 0;
-  if (!gst_element_query_duration(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
-                                  &dur)) {
-    return 0;
+  if (gst_element_query_duration(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
+                                 &dur) &&
+      dur > 0) {
+    known_duration_ns_ = dur;
+    return dur;
   }
-  return dur;
+  // The query fails for a moment while playbin is mid state change (pause,
+  // seek, startup on a loaded machine). The track's length has not changed.
+  return known_duration_ns_;
 }
 
 std::size_t purge_stale_download_buffers(const std::string& dir,

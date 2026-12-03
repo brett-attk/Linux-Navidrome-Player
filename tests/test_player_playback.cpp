@@ -121,13 +121,18 @@ TEST(PlayerPlayback, plays_file_to_eos_with_progress_and_beat_levels) {
 
 TEST(PlayerPlayback, pause_resume_toggle_and_seek) {
   silent_output();
-  WavFile wav(4.0);
+  // Playback runs in real time even into fakesink. A short track can reach
+  // EOS (and drop its duration) while a loaded machine starves this thread,
+  // so the track is long enough that no stall outlasts it. While playbin is
+  // still wiring up, a duration query can briefly fail, so wait for the full
+  // length rather than trusting the first answer.
+  WavFile wav(60.0);
   Player player;
   Events ev;
   ev.attach(player);
   player.play_uri(wav.uri);
-  CHECK_TRUE(pump_until([&] { return player.duration_ns() > 0; }, 15000));
-  CHECK(player.duration_ns() > 3 * kSecondNs);
+  CHECK_TRUE(pump_until([&] { return player.duration_ns() > 59 * kSecondNs; },
+                        15000));
 
   player.pause();
   CHECK(player.state() == State::Paused);
@@ -142,9 +147,9 @@ TEST(PlayerPlayback, pause_resume_toggle_and_seek) {
   player.toggle_pause();
   CHECK(player.state() == State::Playing);
   player.seek_ns(-5);  // ignored
-  player.seek_ns(3 * kSecondNs);
+  player.seek_ns(59 * kSecondNs);
   CHECK_TRUE(pump_until([&] { return ev.eos == 1; }, 15000));
-  // Whole 4 s track did not have to play: the seek moved us near the end.
+  // Whole 60 s track did not have to play: the seek moved us near the end.
 
   player.stop();
   CHECK(player.state() == State::Stopped);

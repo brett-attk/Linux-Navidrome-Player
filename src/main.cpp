@@ -13,8 +13,10 @@ namespace {
 // Owns the single main window for the process lifetime.
 std::unique_ptr<radio::ui::MainWindow> g_window;
 
-// Filled by GApplication option parsing before activate.
-gboolean g_opengl_home_fx = FALSE;
+// Filled by GApplication option parsing before activate. OpenGL is the
+// default; the beat stage falls back to Cairo on its own when GL is missing
+// or fails, and --no-opengl-home-fx forces Cairo.
+gboolean g_opengl_home_fx = TRUE;
 
 void on_activate(GApplication* app, gpointer) {
   radio::util::log_info("app", "activate");
@@ -63,10 +65,14 @@ int main(int argc, char** argv) {
                                   G_APPLICATION_DEFAULT_FLAGS);
 
   const GOptionEntry entries[] = {
-      {"opengl-home-fx", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE,
+      {"no-opengl-home-fx", 0, G_OPTION_FLAG_REVERSE, G_OPTION_ARG_NONE,
        &g_opengl_home_fx,
-       "Use OpenGL for Home beat visuals (richer additive FX; 3D starfield/"
-       "tunnel/orbits)",
+       "Draw Home beat visuals with Cairo instead of OpenGL (OpenGL is the "
+       "default and falls back to Cairo when unsupported)",
+       nullptr},
+      // Kept so older launch scripts still start; OpenGL is now the default.
+      {"opengl-home-fx", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_NONE,
+       &g_opengl_home_fx, "Use OpenGL for Home beat visuals (the default)",
        nullptr},
       {nullptr, 0, 0, G_OPTION_ARG_NONE, nullptr, nullptr, nullptr},
   };
@@ -78,8 +84,7 @@ int main(int argc, char** argv) {
   if (g_opengl_home_fx) {
     radio::util::log_info(
         "app",
-        std::string{"opengl-home-fx was requested; inspect category=beat "
-                    "lines in "} +
+        std::string{"opengl-home-fx was on; inspect category=beat lines in "} +
             radio::util::log_path());
   }
   radio::util::log_info("app", "application_run finished status=" +

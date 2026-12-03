@@ -357,7 +357,7 @@ void BeatStage::restore_parked_text_effect() {
   }
   clear_transient();
   invalidate_text_texture();
-  if (effect_ == Effect::CreditFly) {
+  if (effect_ == Effect::CreditFly && active_) {  // see pick_next_effect
     seed_starfield(use_opengl_ ? 220 : 140);
   }
   util::log_info("beat", std::string{"restore pinned text effect="} +
@@ -400,8 +400,13 @@ void BeatStage::pick_next_effect() {
     invalidate_text_texture();
   }
 
-  if (effect_ == Effect::StarField || effect_ == Effect::Lattice ||
-      effect_ == Effect::CreditFly) {
+  // Seed only while playing. Stars recycle rather than expire, so a field
+  // seeded while inactive (e.g. the constructor's first pick) would keep
+  // tick() returning true forever. The tick functions refill once active.
+  if (!active_) {
+    // Nothing to seed.
+  } else if (effect_ == Effect::StarField || effect_ == Effect::Lattice ||
+             effect_ == Effect::CreditFly) {
     const int base = effect_ == Effect::Lattice ? 64 : 140;
     seed_starfield(use_opengl_ ? base + 80 : base);
   } else if (effect_ == Effect::ColorSnow) {

@@ -133,9 +133,10 @@ cmake --build build -j"$(nproc)"
 ```bash
 ./build/radio-player
 
-# Optional: richer OpenGL Home beat visuals (falls back to Cairo if GL fails)
-# Needs desktop OpenGL 3.3 core or OpenGL ES 3.0 (e.g. ARM boards).
-./build/radio-player --opengl-home-fx
+# Home beat visuals use OpenGL by default (desktop OpenGL 3.3 core or
+# OpenGL ES 3.0, e.g. ARM boards) and fall back to Cairo when GL is
+# unsupported or fails. To force Cairo:
+./build/radio-player --no-opengl-home-fx
 ```
 
 To install it into your user app menu (Activities / launcher) with the retro radio icon, see [§7 Install so it appears with your other apps](#7-install-so-it-appears-with-your-other-apps).
@@ -328,7 +329,7 @@ gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || tr
 - **Equalizer** (10 bands) with genre presets; turn it off for normal/flat sound
 - Optional **local network discovery** to find a Navidrome server without typing its address
 - **Minimal player** mode: hide the browse panes and shrink to a compact, draggable player window (toggle in the player bar; preference is remembered). The mini window has only minimize and close buttons: it cannot be maximized, and karaoke fullscreen (and **F11**) is unavailable until you expand back to the full player. A window that was maximized before mini mode is maximized again when you expand
-- **Beat stage** on Home while a song is playing: random on-beat visuals (fireworks, neon bars, color snow, starfield, and more) with shifting colors. Click to lock/unlock the current animation; **Ctrl+Shift+A** skips to the next one. Pass `--opengl-home-fx` for OpenGL rendering (additive glow plus perspective 3D on starfield/tunnel/orbits; falls back to Cairo if GL init fails). The fullscreen button in the player bar (or **F11**; **Escape** leaves) fills the screen with that same stage — OpenGL when the flag is on, otherwise Cairo — and overlays a scrolling lyric column: several rows stay visible, the current row stays bright inside the middle half of the screen, and the others fade as they move off. Fullscreen hides the click-to-lock hint, ignores clicks so a pinned animation stays pinned, and hides the pointer after a few seconds until you move it. It also skips the title, artist, and album text animations (Title Wave, Name Halo, Credit Fly, Echo Stack) so they do not cover the lyrics; a pinned text animation returns when you leave. Analysis runs on a leaky side-chain so **playback stays primary** if visuals fall behind
+- **Beat stage** on Home while a song is playing: random on-beat visuals (fireworks, neon bars, color snow, starfield, and more) with shifting colors. Click to lock/unlock the current animation; **Ctrl+Shift+A** skips to the next one. Rendering uses OpenGL by default (additive glow plus perspective 3D on starfield/tunnel/orbits) and falls back to Cairo when OpenGL is unsupported or fails; `--no-opengl-home-fx` forces Cairo. The fullscreen button in the player bar (or **F11**; **Escape** leaves) fills the screen with that same stage — OpenGL unless it fell back or was turned off, otherwise Cairo — and overlays a scrolling lyric column: several rows stay visible, the current row stays bright inside the middle half of the screen, and the others fade as they move off. Fullscreen hides the click-to-lock hint, ignores clicks so a pinned animation stays pinned, and hides the pointer after a few seconds until you move it. It also skips the title, artist, and album text animations (Title Wave, Name Halo, Credit Fly, Echo Stack) so they do not cover the lyrics; a pinned text animation returns when you leave. Analysis runs on a leaky side-chain so **playback stays primary** if visuals fall behind
 - **Background library sync**: Home rows and artists refresh periodically on a worker thread with its own network session (~45s after connect, then about every 3 minutes), so new server content appears without navigating away — and without interrupting playback
 
 ---
