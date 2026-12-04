@@ -15,6 +15,8 @@ Song parse_song(const nlohmann::json& j);
 Album parse_album(const nlohmann::json& j);
 Artist parse_artist(const nlohmann::json& j);
 std::optional<ClientError> parse_api_error(const nlohmann::json& root);
+// Body of a search3 reply (root = whole response). Missing parts are empty.
+SearchResult parse_search3(const nlohmann::json& root);
 
 // `j[key]` for read-only JSON from the server. nlohmann's const operator[]
 // asserts (aborts the app) on a missing key; this returns null instead, and

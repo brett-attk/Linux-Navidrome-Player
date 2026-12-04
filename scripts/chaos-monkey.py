@@ -12,14 +12,30 @@ back at the end unless you pass --keep-session.
 Keyboard events from AT-SPI do not reach the window, so fullscreen karaoke is
 left by closing the window. That ends the session.
 
+DJ mode: the "DJ" header button opens the separate "DJ Mode" window, which is
+left open some of the time while the main window is clicked. DJ actions:
+search, the Artists/Starred/Random tabs, Back, selecting a library row and
+pressing Open / Play next / Add to queue, selecting a queue row and pressing
+Play now / Move to top / Remove, the DJ transport, crossfade (random 0-12 s),
+EQ, Shuffle/Clear up next, and fast bursts of these while music plays.
+AT-SPI cannot right-click or drag, so the context menus and drag-and-drop
+are covered by the UI tests (tests/ui/test_dj_window.cpp) instead.
+
 A run fails on a fatal signal, a GTK/Adwaita/GLib/Gdk error, a "Trying to
 measure" warning, an unexpected exit, or a shutdown with no "shutting down"
-line. Replay a failure with the printed seed.
+line. Playback interruptions fail it too: a gap between tracks or a mid-track
+underrun, a main loop that stopped responding, or one stalled for
+STALL_FAIL_MS or more. Shorter stalls are listed at the end of the run.
+Replay a failure with the printed seed.
 
 Examples:
   python3 scripts/chaos-monkey.py
   python3 scripts/chaos-monkey.py --seed 61351128 --sessions 3 --actions 40
   python3 scripts/chaos-monkey.py --no-opengl --sessions 1 --actions 12
+  python3 scripts/chaos-monkey.py --no-dj --sessions 1 --actions 12
+
+The app is launched with --dj-mode so the DJ window gets exercised; --no-dj
+launches it without, and fails if a DJ button shows up anyway.
 """
 
 from __future__ import annotations
@@ -39,6 +55,10 @@ APP_NAME = "ai.workspace.radioplayer"
 FRAME_NAME = "Radio Player"
 EQ_FRAME = "Equalizer"
 CONNECT_FRAME = "Connect to Navidrome"
+DJ_FRAME = "DJ Mode"
+DJ_SEARCH_WORDS = ("a", "the", "love", "night", "e", "zz", "")
+# A main-loop stall this long fails the run; shorter ones are reported.
+STALL_FAIL_MS = 500
 
 BAD_LOG_MARKERS = (
     "[crash]",
@@ -48,7 +68,13 @@ BAD_LOG_MARKERS = (
     "[ERROR] [Adwaita]",
     "[ERROR] [GLib",
     "[ERROR] [Gdk",
+    # Playback interruptions.
+    "[WARN] [transport] gap",
+    "[WARN] [playback] underrun",
+    "[ERROR] [perf] main loop not responding",
 )
+STALL_MARKER = "[WARN] [perf] main loop stalled ms="
+
 BAD_ERR_MARKERS = (
     "ERROR: AddressSanitizer",
     "runtime error:",  # UBSan
@@ -103,13 +129,48 @@ def read_new(path: Path, pos: int) -> tuple[int, str]:
         return handle.tell(), text
 
 
+DJ_POOL = (
+    "dj-search",
+    "dj-search",
+    "dj-add",
+    "dj-add",
+    "dj-add",
+    "dj-queue-row",
+    "dj-queue-row",
+    "dj:Artists",
+    "dj:Starred",
+    "dj:Random",
+    "dj:Back",
+    "dj:Previous",
+    "dj:Play/Pause",
+    "dj:Next",
+    "dj:EQ",
+    "dj:Shuffle up next",
+    "dj:Clear up next",
+    "dj-crossfade",
+    "dj-burst",
+    "dj-close",
+    "dj-open",  # already open: brings it forward
+)
+DJ_BURST = ("dj-add", "dj-queue-row", "dj:Shuffle up next", "dj:Next", "dj-crossfade", "dj-search", "dj-add", "dj-queue-row")
+
+
 def bad_lines(text: str, markers: tuple[str, ...]) -> list[str]:
     return [line for line in text.splitlines() if any(m in line for m in markers)]
 
 
+def stall_ms(line: str) -> int:
+    try:
+        return int(line.split(STALL_MARKER, 1)[1].split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
 class Session:
-    def __init__(self, atspi, generation: int, binary: Path, opengl: bool, out_dir: Path):
+    def __init__(self, atspi, generation: int, binary: Path, opengl: bool, out_dir: Path,
+                 dj: bool = True):
         self.atspi = atspi
+        self.dj = dj
         self.generation = generation
         self.out_dir = out_dir
         self.stdout_path = out_dir / f"session-{generation}.out"
@@ -117,6 +178,8 @@ class Session:
         cmd = [str(binary)]
         if not opengl:
             cmd.append("--no-opengl-home-fx")
+        if dj:
+            cmd.append("--dj-mode")
         self.stdout_handle = self.stdout_path.open("w")
         self.stderr_handle = self.stderr_path.open("w")
         self.proc = subprocess.Popen(
@@ -130,6 +193,7 @@ class Session:
         self.err_pos = 0
         self.closed_on_purpose = False
         self.actions: list[str] = []
+        self.stalls: list[str] = []
 
     def close_handles(self) -> None:
         self.stdout_handle.close()
@@ -306,7 +370,93 @@ class Session:
         return bool(iface.do_action(0))
 
     def click_named(self, name: str) -> bool:
-        return self.click(self.find(self.app(), name))
+        # Main-window buttons: the DJ window has its own "Artists", "EQ"...
+        scope = self.main_frame(self.app()) or self.app()
+        return self.click(self.find(scope, name))
+
+    # ---- DJ mode ---------------------------------------------------------
+
+    def dj_frame(self):
+        root = self.app()
+        if root is None:
+            return None
+        try:
+            count = root.get_child_count()
+        except Exception:  # noqa: BLE001
+            return None
+        for index in range(count):
+            try:
+                child = root.get_child_at_index(index)
+                if (child.get_role_name() or "") == "frame" and (child.get_name() or "") == DJ_FRAME:
+                    return child
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def dj_open(self) -> bool:
+        return self.dj_frame() is not None
+
+    def dj_find(self, name: str):
+        return self.find(self.dj_frame(), name)
+
+    def dj_click(self, name: str) -> bool:
+        return self.click(self.dj_find(name))
+
+    def dj_close(self) -> bool:
+        frame = self.dj_frame()
+        if frame is None:
+            return False
+        iface = frame.get_action_iface()
+        if iface is None or iface.get_n_actions() < 1:
+            return False
+        return bool(iface.do_action(0))
+
+    def dj_search(self) -> bool:
+        entry = self.dj_find("Search library")
+        if entry is None:
+            return False
+        iface = entry.get_editable_text_iface()
+        if iface is None:
+            return False
+        return bool(iface.set_text_contents(random.choice(DJ_SEARCH_WORDS)))
+
+    def dj_crossfade(self) -> bool:
+        spin = self.dj_find("Crossfade seconds")
+        if spin is None:
+            return False
+        iface = spin.get_value_iface()
+        if iface is None:
+            return False
+        return bool(iface.set_current_value(float(random.randint(0, 12))))
+
+    def dj_list(self, name: str):
+        for acc in self.find_all(self.dj_frame(), name):
+            try:
+                if (acc.get_role_name() or "") == "list":
+                    return acc
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def dj_select(self, list_name: str) -> bool:
+        lst = self.dj_list(list_name)
+        if lst is None:
+            return False
+        count = lst.get_child_count()
+        if count < 1:
+            return False
+        sel = lst.get_selection_iface()
+        if sel is None:
+            return False
+        return bool(sel.select_child(random.randrange(count)))
+
+    def dj_row_action(self, list_name: str, buttons: tuple[str, ...]) -> bool:
+        # AT-SPI can't right-click: select a row, then press one of the
+        # buttons that act on the selection (same handlers as the menu).
+        if not self.dj_select(list_name):
+            return True  # empty or still loading
+        time.sleep(0.05)
+        return self.dj_click(random.choice(buttons))
 
     def click_transport(self, label: str) -> bool:
         return self.click(self.transport(self.app(), TRANSPORT[label]))
@@ -315,6 +465,11 @@ class Session:
         self.pos, log_text = read_new(log_path(), self.pos)
         self.err_pos, err_text = read_new(self.stderr_path, self.err_pos)
         hits = bad_lines(log_text, BAD_LOG_MARKERS)
+        for line in bad_lines(log_text, (STALL_MARKER,)):
+            if stall_ms(line) >= STALL_FAIL_MS:
+                hits.append(line)
+            else:
+                self.stalls.append(line)
         hits.extend(f"stderr: {line}" for line in bad_lines(err_text, BAD_ERR_MARKERS))
         return hits, log_text
 
@@ -345,6 +500,26 @@ class Session:
             return False
         if label == "eq-close":
             return self.step(label, self.close_eq, delay)
+        if label == "dj-open":
+            return self.step(label, lambda: self.click_named("DJ"), delay)
+        if label == "dj-close":
+            return self.step(label, self.dj_close, delay)
+        if label == "dj-search":
+            return self.step(label, self.dj_search, delay)
+        if label == "dj-crossfade":
+            return self.step(label, self.dj_crossfade, delay)
+        if label == "dj-add":
+            return self.step(label, lambda: self.dj_row_action("Library", ("Add to queue", "Play next", "Open")), delay)
+        if label == "dj-queue-row":
+            return self.step(label, lambda: self.dj_row_action("Up next", ("Remove", "Move to top", "Play now")), delay)
+        if label.startswith("dj:"):
+            return self.step(label, lambda name=label[3:]: self.dj_click(name), delay)
+        if label == "dj-burst":
+            # Fast mixed DJ edits while music plays.
+            for burst in random.sample(DJ_BURST, k=len(DJ_BURST)):
+                if not self.act(burst, 0.08):
+                    return False
+            return True
         if label == "server-cancel":
             return self.step(label, self.cancel_connect, delay)
         if label == "maximize":
@@ -373,6 +548,10 @@ class Session:
     def random_action(self, root) -> bool:
         if self.connect_open(root):
             return self.act("server-cancel")
+        if self.dj_open() and not self.karaoke_open(root) and random.random() < 0.6:
+            if self.eq_open(root) and random.random() < 0.45:
+                return self.act("eq-close")
+            return self.act(random.choice(DJ_POOL))
         if self.karaoke_open(root):
             options = ["maximize"]
             if self.eq_open(root):
@@ -401,7 +580,12 @@ class Session:
             "maximize",
             "row",
             "burst-transport",
+            "dj-open",
+            "dj-open",
+            "dj-open",
         ]
+        if not self.dj:
+            pool = [label for label in pool if not label.startswith("dj-")]
         return self.act(random.choice(pool))
 
     def finish(self) -> bool:
@@ -417,6 +601,11 @@ class Session:
             root = self.app()
         if root is not None and self.eq_open(root) and random.random() < 0.5:
             if not self.act("eq-close", 0.3):
+                return False
+            root = self.app()
+        # Close DJ first half the time; otherwise the main window takes it down.
+        if self.dj_open() and random.random() < 0.5:
+            if not self.act("dj-close", 0.3):
                 return False
             root = self.app()
         if root is not None and not self.karaoke_open(root):
@@ -446,6 +635,10 @@ class Session:
             print(tail[-800:])
             return False
         print(f"session {self.generation} ok actions={len(self.actions)}")
+        if self.stalls:
+            print(f"  main-loop stalls under {STALL_FAIL_MS} ms: {len(self.stalls)}")
+            for line in self.stalls[-5:]:
+                print(f"    {line}")
         return True
 
     def run(self, actions: int) -> bool:
@@ -463,7 +656,14 @@ class Session:
             return False
         # One scripted pass so playback and a dialog resize always happen,
         # then the random clicks.
-        for label in ("play", random.choice(("EQ", "Aa", "Artists", "chrome"))):
+        if not self.dj:
+            scope = self.main_frame(root) or root
+            if self.find(scope, "DJ") is not None:
+                print("FAIL DJ button shown without --dj-mode")
+                self.close_main()
+                return False
+        start = ("EQ", "Aa", "Artists", "chrome") + (("dj-open", "dj-open") if self.dj else ())
+        for label in ("play", random.choice(start)):
             if not self.act(label):
                 return False
         for _ in range(actions):
@@ -534,6 +734,11 @@ def parse_args() -> argparse.Namespace:
         help="Launch with --no-opengl-home-fx (Cairo visuals).",
     )
     parser.add_argument(
+        "--no-dj",
+        action="store_true",
+        help="Launch without --dj-mode (no DJ window; checks the DJ button is absent).",
+    )
+    parser.add_argument(
         "--keep-session",
         action="store_true",
         help="Leave shuffle, repeat, queue, and minimal mode where the clicks put them.",
@@ -567,7 +772,7 @@ def main() -> int:
 
     seed = args.seed if args.seed is not None else random.randrange(1 << 30)
     random.seed(seed)
-    print(f"seed={seed} sessions={args.sessions} actions={args.actions} opengl={not args.no_opengl}")
+    print(f"seed={seed} sessions={args.sessions} actions={args.actions} opengl={not args.no_opengl} dj={not args.no_dj}")
 
     work = Path(tempfile.mkdtemp(prefix="radio-player-chaos-"))
     print(f"logs={work}")
@@ -575,7 +780,8 @@ def main() -> int:
     ok = True
     try:
         for generation in range(1, args.sessions + 1):
-            session = Session(atspi, generation, binary, not args.no_opengl, work)
+            session = Session(atspi, generation, binary, not args.no_opengl, work,
+                              dj=not args.no_dj)
             try:
                 if not session.run(args.actions):
                     ok = False

@@ -30,6 +30,7 @@ pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(ADWAITA REQUIRED IMPORTED_TARGET libadwaita-1)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
 pkg_check_modules(GST_AUDIO REQUIRED IMPORTED_TARGET gstreamer-audio-1.0)
+pkg_check_modules(GST_CONTROLLER REQUIRED IMPORTED_TARGET gstreamer-controller-1.0)
 pkg_check_modules(LIBSOUP REQUIRED IMPORTED_TARGET libsoup-3.0)
 pkg_check_modules(GDKPIXBUF REQUIRED IMPORTED_TARGET gdk-pixbuf-2.0)
 pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
@@ -43,11 +44,13 @@ endif()
 add_library(radio-core STATIC
   src/config.cpp
   src/session.cpp
+  src/session_saver.cpp
   src/cache/cover_cache.cpp
   src/subsonic/client.cpp
   src/subsonic/parse.cpp
   src/subsonic/library_poller.cpp
   src/audio/player.cpp
+  src/audio/transport.cpp
   src/queue/play_queue.cpp
   src/discovery/lan_discovery.cpp
   src/lyrics/lrc.cpp
@@ -56,6 +59,7 @@ add_library(radio-core STATIC
   src/lyrics/fetcher.cpp
   src/lyrics/service.cpp
   src/util/log.cpp
+  src/util/main_loop_watchdog.cpp
 )
 
 target_include_directories(radio-core PUBLIC
@@ -66,6 +70,7 @@ target_link_libraries(radio-core PUBLIC
   PkgConfig::GTK4
   PkgConfig::GSTREAMER
   PkgConfig::GST_AUDIO
+  PkgConfig::GST_CONTROLLER
   PkgConfig::LIBSOUP
   PkgConfig::GDKPIXBUF
 )
@@ -88,6 +93,8 @@ add_library(radio-ui STATIC
   src/ui/beat_stage_gl.cpp
   src/ui/gl_object.cpp
   src/ui/main_window.cpp
+  src/ui/dj_window.cpp
+  src/ui/row_covers.cpp
 )
 
 target_link_libraries(radio-ui PUBLIC
@@ -111,8 +118,10 @@ enable_testing()
 add_executable(radio-tests
   tests/test_main.cpp
   tests/test_play_queue.cpp
+  tests/test_queue_timing.cpp
   tests/test_util_safe.cpp
   tests/test_log.cpp
+  tests/test_main_loop_watchdog.cpp
   tests/test_eq_settings.cpp
   tests/test_config_session.cpp
   tests/test_cover_cache.cpp
@@ -125,6 +134,7 @@ add_executable(radio-tests
   tests/test_library_poller.cpp
   tests/test_player_buffering.cpp
   tests/test_player_playback.cpp
+  tests/test_transport.cpp
   tests/test_lyrics_lrc.cpp
   tests/test_lyricsfile.cpp
   tests/test_lyrics_store.cpp
@@ -165,6 +175,7 @@ add_executable(radio-ui-tests
   tests/ui/test_lyrics_widgets.cpp
   tests/ui/test_dialogs.cpp
   tests/ui/test_main_window.cpp
+  tests/ui/test_dj_window.cpp
 )
 
 target_include_directories(radio-ui-tests PRIVATE

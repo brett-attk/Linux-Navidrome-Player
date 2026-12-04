@@ -3,6 +3,7 @@
 #include "cache/cover_cache.hpp"
 #include "ui/main_window.hpp"
 #include "util/log.hpp"
+#include "util/main_loop_watchdog.hpp"
 
 #include <adwaita.h>
 
@@ -17,6 +18,8 @@ std::unique_ptr<radio::ui::MainWindow> g_window;
 // default; the beat stage falls back to Cairo on its own when GL is missing
 // or fails, and --no-opengl-home-fx forces Cairo.
 gboolean g_opengl_home_fx = TRUE;
+// DJ mode (the DJ window) is offered only with --dj-mode.
+gboolean g_dj_mode = FALSE;
 
 void on_activate(GApplication* app, gpointer) {
   radio::util::log_info("app", "activate");
@@ -30,9 +33,10 @@ void on_activate(GApplication* app, gpointer) {
         g_get_user_cache_dir(), prgname != nullptr ? prgname : "");
     radio::util::log_info(
         "app", std::string{"creating main window opengl_home_fx="} +
-                   (g_opengl_home_fx ? "true" : "false"));
-    g_window = std::make_unique<radio::ui::MainWindow>(ADW_APPLICATION(app),
-                                                       g_opengl_home_fx != FALSE);
+                   (g_opengl_home_fx ? "true" : "false") +
+                   " dj_mode=" + (g_dj_mode ? "true" : "false"));
+    g_window = std::make_unique<radio::ui::MainWindow>(
+        ADW_APPLICATION(app), g_opengl_home_fx != FALSE, g_dj_mode != FALSE);
   }
   g_window->present();
 }
@@ -74,13 +78,22 @@ int main(int argc, char** argv) {
       {"opengl-home-fx", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_NONE,
        &g_opengl_home_fx, "Use OpenGL for Home beat visuals (the default)",
        nullptr},
+      {"dj-mode", 0, 0, G_OPTION_ARG_NONE, &g_dj_mode,
+       "Enable DJ mode: a DJ button (and Ctrl+D) opens a separate window for "
+       "search, queue arranging, crossfade and queue timing",
+       nullptr},
       {nullptr, 0, 0, G_OPTION_ARG_NONE, nullptr, nullptr, nullptr},
   };
   g_application_add_main_option_entries(G_APPLICATION(app), entries);
 
   g_signal_connect(app, "activate", G_CALLBACK(on_activate), nullptr);
-  // Blocks here until the app quits; returns process exit code.
-  const int status = g_application_run(G_APPLICATION(app), argc, argv);
+  int status = 0;
+  {
+    // Logs main-loop stalls ([perf]) so UI work that blocks can be traced.
+    radio::util::MainLoopWatchdog watchdog;
+    // Blocks here until the app quits; returns process exit code.
+    status = g_application_run(G_APPLICATION(app), argc, argv);
+  }
   if (g_opengl_home_fx) {
     radio::util::log_info(
         "app",

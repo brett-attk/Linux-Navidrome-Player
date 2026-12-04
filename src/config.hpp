@@ -12,6 +12,8 @@ struct AppConfig {
   std::string password;
   double volume = 0.8;
   bool minimal_player = false;
+  // Track changes: 0 = gapless, 1..12 = crossfade seconds (DJ window).
+  int crossfade_seconds = 0;
   audio::EqSettings eq;
 };
 

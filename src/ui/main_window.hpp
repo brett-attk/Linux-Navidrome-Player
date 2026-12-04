@@ -1,15 +1,19 @@
 #pragma once
 
 #include "audio/player.hpp"
+#include "audio/transport.hpp"
 #include "config.hpp"
 #include "lyrics/service.hpp"
 #include "lyrics/store.hpp"
 #include "queue/play_queue.hpp"
 #include "session.hpp"
+#include "session_saver.hpp"
 #include "subsonic/client.hpp"
 #include "subsonic/library_poller.hpp"
 #include "subsonic/models.hpp"
 #include "ui/beat_stage.hpp"
+#include "ui/dj_host.hpp"
+#include "ui/dj_window.hpp"
 #include "ui/karaoke_overlay.hpp"
 #include "ui/lyrics_window.hpp"
 
@@ -28,16 +32,40 @@ namespace radio::ui {
 // Important lifetime rule: many lambdas capture `this` and run later (HTTP,
 // timers). Before touching widgets they must check `ui_alive_`, which becomes
 // false in on_ui_destroyed().
-class MainWindow {
+class MainWindow final : public DjHost {
   friend struct MainWindowTestAccess;  // tests/ui only
 
  public:
   // `explicit` prevents accidental MainWindow window = app; conversions.
   // opengl_home_fx enables the GtkGLArea beat-stage path (on by default; CLI
   // --no-opengl-home-fx turns it off). It falls back to Cairo on GL failure.
-  explicit MainWindow(AdwApplication* app, bool opengl_home_fx = true);
-  ~MainWindow();
+  // dj_mode: offer the DJ window (header button, Ctrl+D). Off by default;
+  // the app turns it on with --dj-mode.
+  explicit MainWindow(AdwApplication* app, bool opengl_home_fx = true, bool dj_mode = false);
+  ~MainWindow() override;
   void present();
+
+  // DjHost (the DJ window's view of the app; see ui/dj_host.hpp).
+  const queue::PlayQueue& dj_queue() const override { return queue_; }
+  subsonic::Client& dj_client() override { return client_; }
+  audio::State dj_playback_state() const override { return player_.state(); }
+  std::int64_t dj_position_ns() const override;
+  std::int64_t dj_duration_ns() const override;
+  void dj_play_next(std::vector<subsonic::Song> songs) override;
+  void dj_append(std::vector<subsonic::Song> songs) override;
+  void dj_insert(std::size_t pos, std::vector<subsonic::Song> songs) override;
+  void dj_play_now(std::vector<subsonic::Song> songs) override;
+  bool dj_move(std::size_t from, std::size_t to) override;
+  bool dj_remove(std::size_t pos) override;
+  void dj_play_at(std::size_t pos) override;
+  void dj_clear_upcoming() override;
+  void dj_shuffle_upcoming() override;
+  void dj_prev() override { on_prev(); }
+  void dj_play_pause() override { on_play_pause(); }
+  void dj_next() override { on_next(); }
+  void dj_open_eq(GtkWindow* parent) override;
+  int dj_crossfade_seconds() const override { return config_.crossfade_seconds; }
+  void dj_set_crossfade_seconds(int seconds) override;
 
  private:
   enum class NavPage { Home, Artists };
@@ -65,6 +93,26 @@ class MainWindow {
   void sync_playing_song_list_selection();
   void play_songs(std::vector<subsonic::Song> songs, std::size_t start_index);
   void play_current();
+  // Now-playing UI, lyrics, now-playing scrobble for the current queue song,
+  // without touching playback (an automatic transition already started it).
+  void make_current_song_ui(const subsonic::Song& song, std::int64_t start_ns);
+  // Transport started the next song by itself (gapless or crossfade).
+  void on_track_started(const std::string& tag);
+  // After any change to the queue or the current song: saves the session,
+  // hands the next song to the transport, tells the DJ window.
+  // defer_save: coalesce the session write (rapid DJ edits on big queues).
+  void on_queue_changed(const char* why, bool defer_save = false);
+  void flush_session_save();
+  void push_next_track();
+  // Stops playback and clears the now-playing UI (queue ran out).
+  void end_of_queue();
+  void open_dj_window();
+  void close_dj_window();
+  // After DJ adds songs (first one at play-order `first_pos`): queue only;
+  // never starts playback.
+  void dj_after_insert(const char* op, std::size_t added, std::size_t first_pos);
+  // Shows `song` as current without playing it (waits for the play button).
+  void show_ready_song(const subsonic::Song& song);
   void maybe_submit_scrobble(bool force = false);
   void save_playback_session();
   void restore_playback_session();
@@ -178,10 +226,21 @@ class MainWindow {
 
   subsonic::Client client_;
   subsonic::LibraryPoller library_poller_;
-  audio::Player player_;
+  // Two decks: gapless / crossfaded track changes (audio::Transport).
+  audio::Transport player_;
+  // Session writes happen off the main thread (big queues are slow to save).
+  SessionSaver session_saver_;
+  std::string pushed_next_id_;  // last next-song id handed to player_
   queue::PlayQueue queue_;
   lyrics::LyricsService lyrics_service_;
   std::unique_ptr<LyricsWindow> lyrics_window_;
+  // DJ mode pop-up (null while closed). Opened by the header "DJ" button or
+  // Ctrl+D; all of its queue edits come back through the DjHost methods.
+  std::unique_ptr<DjWindow> dj_window_;
+  std::unique_ptr<DjWindow> dj_closed_;  // freed from an idle after close
+  unsigned dj_reset_id_ = 0;
+  unsigned session_defer_id_ = 0;  // debounced save after DJ edits
+  GtkWidget* dj_button_ = nullptr;
   std::unique_ptr<KaraokeOverlay> karaoke_overlay_;
   GtkWidget* karaoke_layer_ = nullptr;
   lyrics::LyricsDocument current_lyrics_;
@@ -189,6 +248,7 @@ class MainWindow {
   bool lyrics_available_ = false;
   bool lyrics_drawer_expanded_window_ = false;
   bool opengl_home_fx_ = false;
+  bool dj_mode_ = false;
   AppConfig config_;
 
   std::vector<subsonic::Artist> artists_;

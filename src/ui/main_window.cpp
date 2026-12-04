@@ -6,6 +6,7 @@
 #include "ui/eq_dialog.hpp"
 #include "ui/beat_stage.hpp"
 #include "util/log.hpp"
+#include "util/main_loop_watchdog.hpp"
 #include "util/safe.hpp"
 #include "util/scrobble.hpp"
 
@@ -127,11 +128,14 @@ void scroll_list_row_into_view(GtkListBox* list, GtkListBoxRow* row) {
 
 }  // namespace
 
-MainWindow::MainWindow(AdwApplication* app, bool opengl_home_fx)
-    : app_(app), opengl_home_fx_(opengl_home_fx) {
+MainWindow::MainWindow(AdwApplication* app, bool opengl_home_fx, bool dj_mode)
+    : app_(app), opengl_home_fx_(opengl_home_fx), dj_mode_(dj_mode) {
   config_ = ConfigStore::load();
   player_.set_volume(config_.volume);
   player_.set_eq(config_.eq);
+  player_.set_crossfade_seconds(config_.crossfade_seconds);
+  player_.set_track_started_callback(
+      [this](const std::string& tag) { on_track_started(tag); });
 
   player_.set_state_callback([this](audio::State state) {
     if (!ui_alive_ || !GTK_IS_BUTTON(play_pause_button_)) {
@@ -142,6 +146,9 @@ MainWindow::MainWindow(AdwApplication* app, bool opengl_home_fx)
                                        : "media-playback-start-symbolic";
     gtk_button_set_icon_name(play_pause_button_, icon);
     sync_beat_stage_active();
+    if (dj_window_) {
+      dj_window_->state_changed();
+    }
   });
 
   player_.set_progress_callback([this](std::int64_t pos, std::int64_t dur) {
@@ -157,6 +164,9 @@ MainWindow::MainWindow(AdwApplication* app, bool opengl_home_fx)
     }
     // Submit once the listen threshold is crossed, even before track end.
     maybe_submit_scrobble(false);
+    if (dj_window_) {
+      dj_window_->progress(pos, dur);
+    }
   });
 
   lyrics_service_.set_ready_callback(
@@ -245,6 +255,13 @@ void MainWindow::on_ui_destroyed() {
   if (!ui_alive_) {
     return;
   }
+  close_dj_window();
+  flush_session_save();
+  if (dj_reset_id_) {
+    g_source_remove(dj_reset_id_);
+    dj_reset_id_ = 0;
+  }
+  dj_closed_.reset();
   if (karaoke_fullscreen_) {
     leave_karaoke_fullscreen();
   }
@@ -284,6 +301,7 @@ void MainWindow::on_ui_destroyed() {
   player_.set_progress_callback({});
   player_.set_eos_callback({});
   player_.set_error_callback({});
+  player_.set_track_started_callback({});
   player_.stop();
 
   play_pause_button_ = nullptr;
@@ -383,6 +401,17 @@ void MainWindow::build_ui() {
                            }),
                            this);
   adw_header_bar_pack_start(ADW_HEADER_BAR(header), refresh_btn);
+  if (dj_mode_) {
+    dj_button_ = gtk_button_new_with_label("DJ");
+    gtk_widget_set_tooltip_text(dj_button_,
+                                "DJ mode: browse, search and arrange the queue (Ctrl+D)");
+    g_signal_connect_swapped(dj_button_, "clicked",
+                             G_CALLBACK(+[](gpointer self) {
+                               static_cast<MainWindow*>(self)->open_dj_window();
+                             }),
+                             this);
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), dj_button_);
+  }
 
   status_label_ = GTK_LABEL(gtk_label_new(""));
   gtk_widget_add_css_class(GTK_WIDGET(status_label_), "dim-label");
@@ -1437,6 +1466,9 @@ void MainWindow::on_library_snapshot(subsonic::LibrarySnapshot snapshot) {
   // Apply on the main thread only. Never touch the player or abort UI HTTP.
   const bool artists_changed =
       !subsonic::library_artists_equivalent(artists_, snapshot.artists);
+  if (dj_window_ && artists_changed) {
+    dj_window_->library_changed();
+  }
 
   auto starred_songs = snapshot.home_starred.songs;
   if (starred_songs.size() > 20) {
@@ -1800,7 +1832,7 @@ void MainWindow::save_playback_session() {
   } else {
     session.position_ns = 0;
   }
-  SessionStore::save(session);
+  session_saver_.save(std::move(session));
 }
 
 void MainWindow::restore_playback_session() {
@@ -1857,18 +1889,28 @@ void MainWindow::play_current() {
     set_status("Cannot stream: not connected or missing song id", 5);
     return;
   }
-  current_song_id_ = song->id;
-  scrobbled_current_ = false;
-  set_now_playing(*song);
-  update_song_details(song);
-  sync_playing_annotation_controls();
-  sync_playing_song_list_selection();
+  util::watchdog_note("play_current");
   const std::int64_t start_ns = resume_position_ns_;
   resume_position_ns_ = -1;
+  const subsonic::Song current = *song;
+  make_current_song_ui(current, start_ns);
+  player_.play_uri(uri, start_ns);
+  set_status("Playing " + current.title);
+  on_queue_changed("play");
+}
+
+void MainWindow::make_current_song_ui(const subsonic::Song& song,
+                                      std::int64_t start_ns) {
+  current_song_id_ = song.id;
+  scrobbled_current_ = false;
+  set_now_playing(song);
+  update_song_details(&song);
+  sync_playing_annotation_controls();
+  sync_playing_song_list_selection();
   util::log_info(
       "playback",
-      "play_current id=" + song->id + " title=\"" + song->title +
-          "\" artist=\"" + song->artist + "\" album_id=" + song->album_id +
+      "play_current id=" + song.id + " title=\"" + song.title +
+          "\" artist=\"" + song.artist + "\" album_id=" + song.album_id +
           " index=" + std::to_string(queue_.current_index()) + "/" +
           std::to_string(queue_.size()) +
           " start_ns=" + std::to_string(start_ns));
@@ -1876,17 +1918,86 @@ void MainWindow::play_current() {
   lyrics_sources_.clear();
   set_lyrics_button_available(false);
   if (lyrics_window_ && lyrics_window_->is_open()) {
-    lyrics_window_->show_loading(song->artist, song->title);
+    lyrics_window_->show_loading(song.artist, song.title);
   }
   if (karaoke_overlay_) {
-    karaoke_overlay_->show_loading(song->artist, song->title);
+    karaoke_overlay_->show_loading(song.artist, song.title);
   }
-  player_.play_uri(uri, start_ns);
-  lyrics_service_.request(*song);
+  lyrics_service_.request(song);
   // Now-playing notification (does not increment play count).
-  client_.scrobble(song->id, false);
-  set_status("Playing " + song->title);
-  save_playback_session();
+  client_.scrobble(song.id, false);
+}
+
+void MainWindow::on_track_started(const std::string& tag) {
+  if (!ui_alive_) {
+    return;
+  }
+  util::watchdog_note("track_started");
+  // The previous song played to (nearly) its end.
+  maybe_submit_scrobble(true);
+  const auto next = queue_.next();
+  if (!next) {
+    // The queue was emptied after the transport took the next song.
+    util::log_warn("queue", "auto-advance with nothing queued; stopping tag=" + tag);
+    end_of_queue();
+    return;
+  }
+  if (!tag.empty() && tag != next->id) {
+    // Gapless committed to a song before the queue was edited: play the
+    // song the queue says is next instead.
+    util::log_warn("queue", "auto-advance got song_id=" + tag + " but queue next is " +
+                                next->id + "; switching");
+    play_current();
+    return;
+  }
+  util::log_info("queue", "auto-advance song_id=" + next->id + " index=" +
+                              std::to_string(queue_.current_index()) + "/" +
+                              std::to_string(queue_.size()));
+  make_current_song_ui(*next, -1);
+  set_status("Playing " + next->title);
+  on_queue_changed("auto-advance");
+}
+
+void MainWindow::on_queue_changed(const char* why, bool defer_save) {
+  if (!defer_save) {
+    if (session_defer_id_) {
+      g_source_remove(session_defer_id_);
+      session_defer_id_ = 0;
+    }
+    save_playback_session();
+  } else if (!session_defer_id_) {
+    session_defer_id_ = g_timeout_add_full(
+        G_PRIORITY_DEFAULT_IDLE, 500,
+        +[](gpointer self) -> gboolean {
+          auto* w = static_cast<MainWindow*>(self);
+          w->session_defer_id_ = 0;
+          util::watchdog_note("session save (deferred)");
+          w->save_playback_session();
+          return G_SOURCE_REMOVE;
+        },
+        this, nullptr);
+  }
+  push_next_track();
+  if (dj_window_) {
+    dj_window_->queue_changed();
+  }
+  util::log_debug("queue", std::string{"changed why="} + why + " size=" +
+                               std::to_string(queue_.size()) + " current=" +
+                               std::to_string(queue_.current_index()));
+}
+
+void MainWindow::push_next_track() {
+  std::optional<subsonic::Song> next;
+  if (queue_.current() != nullptr) {
+    next = queue_.peek_next();
+  }
+  const std::string id = next ? next->id : std::string{};
+  if (id != pushed_next_id_) {
+    util::log_info("queue", "next for transport song_id=" + (id.empty() ? "none" : id));
+    pushed_next_id_ = id;
+  }
+  // Always re-sent: play_uri() clears the transport's next song.
+  player_.set_next_uri(next ? client_.stream_url(next->id) : std::string{}, id);
 }
 
 void MainWindow::apply_song_annotation_locally(
@@ -2068,6 +2179,12 @@ void MainWindow::on_next() {
   if (queue_.next()) {
     play_current();
   } else {
+    end_of_queue();
+  }
+}
+
+void MainWindow::end_of_queue() {
+  {
     util::log_info("queue", "end of queue");
     close_lyrics_window();
     lyrics_service_.cancel();
@@ -2090,7 +2207,11 @@ void MainWindow::on_next() {
       karaoke_overlay_->show_status("Nothing playing");
     }
     sync_playing_annotation_controls();
-    SessionStore::clear();
+    session_saver_.clear();
+    push_next_track();
+    if (dj_window_) {
+      dj_window_->queue_changed();
+    }
   }
 }
 
@@ -2101,7 +2222,7 @@ void MainWindow::on_shuffle() {
   const bool on = gtk_toggle_button_get_active(shuffle_button_);
   util::log_info("queue", std::string{"shuffle="} + (on ? "true" : "false"));
   queue_.set_shuffle(on);
-  save_playback_session();
+  on_queue_changed("shuffle");
 }
 
 void MainWindow::on_repeat() {
@@ -2109,7 +2230,7 @@ void MainWindow::on_repeat() {
   util::log_info("queue",
                  std::string{"repeat="} + repeat_label(queue_.repeat()));
   sync_transport_buttons();
-  save_playback_session();
+  on_queue_changed("repeat");
 }
 
 void MainWindow::apply_eq_settings(const audio::EqSettings& settings) {
@@ -2489,6 +2610,10 @@ bool MainWindow::on_key_pressed(guint keyval, GdkModifierType state) {
   if (mods == static_cast<GdkModifierType>(GDK_CONTROL_MASK | GDK_SHIFT_MASK) &&
       (keyval == GDK_KEY_a || keyval == GDK_KEY_A)) {
     beat_stage_->advance_effect();
+    return true;
+  }
+  if (dj_mode_ && mods == GDK_CONTROL_MASK && (keyval == GDK_KEY_d || keyval == GDK_KEY_D)) {
+    open_dj_window();
     return true;
   }
   if (mods == 0 && keyval == GDK_KEY_F11) {
@@ -3048,7 +3173,7 @@ void MainWindow::load_cover(const std::string& cover_id) {
     return;
   }
   if (cover_id.empty()) {
-    gtk_image_set_from_icon_name(cover_image_, "folder-music-symbolic");
+    CoverLoader::show_placeholder(cover_image_, "folder-music-symbolic");
     return;
   }
   if (!CoverLoader::apply_cached(cover_image_, cover_id, 120, 56)) {
@@ -3124,6 +3249,227 @@ std::string MainWindow::song_list_subtitle(const subsonic::Song& song) {
     sub += " · " + badge;
   }
   return sub;
+}
+
+// ---- DJ mode (DjHost) -------------------------------------------------------
+
+void MainWindow::open_dj_window() {
+  if (!ui_alive_) {
+    return;
+  }
+  if (!dj_mode_) {
+    util::log_info("dj", "not enabled (start with --dj-mode)");
+    return;
+  }
+  util::watchdog_note("dj open");
+  if (dj_window_) {
+    util::log_info("dj", "window already open; presenting");
+    dj_window_->present();
+    return;
+  }
+  dj_window_ = std::make_unique<DjWindow>(*this, [this] {
+    // Called from the DJ window's close-request: stop notifying it now,
+    // free it once its signal handler has returned.
+    dj_closed_ = std::move(dj_window_);
+    if (!dj_reset_id_) {
+      dj_reset_id_ = g_idle_add_full(
+          G_PRIORITY_DEFAULT_IDLE,
+          +[](gpointer self) -> gboolean {
+            auto* w = static_cast<MainWindow*>(self);
+            w->dj_reset_id_ = 0;
+            w->dj_closed_.reset();
+            return G_SOURCE_REMOVE;
+          },
+          this, nullptr);
+    }
+  });
+  dj_window_->present();
+}
+
+void MainWindow::close_dj_window() {
+  if (dj_window_) {
+    util::log_info("dj", "window closed by app");
+    dj_window_.reset();
+  }
+}
+
+void MainWindow::flush_session_save() {
+  if (session_defer_id_) {
+    g_source_remove(session_defer_id_);
+    session_defer_id_ = 0;
+    save_playback_session();
+  }
+}
+
+std::int64_t MainWindow::dj_position_ns() const {
+  if (player_.state() == audio::State::Stopped) {
+    return std::max<std::int64_t>(resume_position_ns_, 0);
+  }
+  return std::max<std::int64_t>(player_.output_position_ns(), 0);
+}
+
+std::int64_t MainWindow::dj_duration_ns() const {
+  const std::int64_t dur = player_.duration_ns();
+  if (dur > 0) {
+    return dur;
+  }
+  const auto* song = queue_.current();
+  return song && song->duration > 0
+             ? static_cast<std::int64_t>(song->duration) * kNsPerSec
+             : 0;
+}
+
+namespace {
+std::string queue_state(const queue::PlayQueue& q) {
+  return "size=" + std::to_string(q.size()) +
+         " current=" + std::to_string(q.current_index());
+}
+}  // namespace
+
+void MainWindow::dj_after_insert(const char* op, std::size_t added, std::size_t first_pos) {
+  util::log_info("queue", std::string{op} + " added=" + std::to_string(added) +
+                              " at=" + std::to_string(first_pos) + " " + queue_state(queue_));
+  // Adding never starts playback. If nothing is current (empty queue, or
+  // the queue played to its end), the first added song becomes current,
+  // ready for the play button, like a restored session.
+  if (added > 0 && player_.state() == audio::State::Stopped) {
+    if (!queue_.current() && queue_.at(first_pos)) {
+      queue_.jump(first_pos);
+    }
+    const auto* song = queue_.current();
+    if (song && song->id != current_song_id_) {
+      show_ready_song(*song);
+    }
+  }
+  on_queue_changed(op, true);
+}
+
+void MainWindow::show_ready_song(const subsonic::Song& song) {
+  util::log_info("queue", "ready song_id=" + song.id + " (press play)");
+  current_song_id_ = song.id;
+  scrobbled_current_ = false;
+  resume_position_ns_ = -1;
+  set_now_playing(song);
+  update_song_details(&song);
+  sync_playing_annotation_controls();
+  sync_playing_song_list_selection();
+  sync_transport_buttons();
+  const std::int64_t duration_ns =
+      song.duration > 0 ? static_cast<std::int64_t>(song.duration) * kNsPerSec : 0;
+  if (duration_ns > 0) {
+    update_progress_labels(0, duration_ns);
+  }
+  set_status("Ready — press play");
+}
+
+void MainWindow::dj_play_next(std::vector<subsonic::Song> songs) {
+  const std::size_t n = songs.size();
+  const std::size_t at = queue_.upcoming_begin();
+  queue_.play_next(std::move(songs));
+  dj_after_insert("play_next", n, at);
+}
+
+void MainWindow::dj_append(std::vector<subsonic::Song> songs) {
+  const std::size_t n = songs.size();
+  const std::size_t at = queue_.size();
+  queue_.append(std::move(songs));
+  dj_after_insert("append", n, at);
+}
+
+void MainWindow::dj_insert(std::size_t pos, std::vector<subsonic::Song> songs) {
+  const std::size_t n = songs.size();
+  // Never before or at the current song: the DJ list only shows what's next.
+  pos = std::clamp(pos, queue_.upcoming_begin(), queue_.size());
+  queue_.insert(pos, std::move(songs));
+  dj_after_insert(("insert pos=" + std::to_string(pos)).c_str(), n, pos);
+}
+
+void MainWindow::dj_play_now(std::vector<subsonic::Song> songs) {
+  if (songs.empty()) {
+    return;
+  }
+  const std::size_t n = songs.size();
+  const bool had_current = queue_.current() != nullptr;
+  const std::size_t at = queue_.upcoming_begin();
+  queue_.play_next(std::move(songs));
+  util::log_info("queue", "play_now added=" + std::to_string(n) + " " +
+                              queue_state(queue_));
+  maybe_submit_scrobble(false);
+  queue_.jump(had_current ? at : queue_.upcoming_begin());
+  resume_position_ns_ = -1;
+  play_current();
+}
+
+bool MainWindow::dj_move(std::size_t from, std::size_t to) {
+  const bool ok = queue_.move(from, to);
+  util::log_info("queue", "move from=" + std::to_string(from) + " to=" +
+                              std::to_string(to) + (ok ? " " : " refused ") +
+                              queue_state(queue_));
+  if (ok) {
+    sync_playing_song_list_selection();
+    on_queue_changed("move", true);
+  }
+  return ok;
+}
+
+bool MainWindow::dj_remove(std::size_t pos) {
+  const auto* song = queue_.at(pos);
+  const std::string id = song ? song->id : std::string{};
+  const bool ok = queue_.remove(pos);
+  util::log_info("queue", "remove pos=" + std::to_string(pos) + " song_id=" + id +
+                              (ok ? " " : " refused ") + queue_state(queue_));
+  if (ok) {
+    on_queue_changed("remove", true);
+  }
+  return ok;
+}
+
+void MainWindow::dj_play_at(std::size_t pos) {
+  if (!queue_.at(pos)) {
+    return;
+  }
+  util::log_info("queue", "jump pos=" + std::to_string(pos) + " " + queue_state(queue_));
+  maybe_submit_scrobble(false);
+  queue_.jump(pos);
+  resume_position_ns_ = -1;
+  play_current();
+}
+
+void MainWindow::dj_clear_upcoming() {
+  queue_.clear_upcoming();
+  util::log_info("queue", "clear_upcoming " + queue_state(queue_));
+  on_queue_changed("clear_upcoming", true);
+}
+
+void MainWindow::dj_shuffle_upcoming() {
+  queue_.shuffle_upcoming();
+  util::log_info("queue", "shuffle_upcoming " + queue_state(queue_));
+  on_queue_changed("shuffle_upcoming", true);
+}
+
+void MainWindow::dj_open_eq(GtkWindow* parent) {
+  if (!ui_alive_) {
+    return;
+  }
+  util::log_info("ui", "open eq dialog from=dj");
+  auto* dialog = new EqDialog(
+      parent ? parent : GTK_WINDOW(window_), config_.eq,
+      [this](const audio::EqSettings& settings) { apply_eq_settings(settings); });
+  dialog->present();
+}
+
+void MainWindow::dj_set_crossfade_seconds(int seconds) {
+  seconds = std::clamp(seconds, 0, audio::Transport::kMaxCrossfadeSeconds);
+  if (seconds == config_.crossfade_seconds) {
+    return;
+  }
+  config_.crossfade_seconds = seconds;
+  player_.set_crossfade_seconds(seconds);
+  util::log_info("transport", seconds == 0 ? std::string{"mode=gapless"}
+                                           : "mode=crossfade seconds=" +
+                                                 std::to_string(seconds));
+  ConfigStore::save(config_);
+  push_next_track();
 }
 
 }  // namespace radio::ui

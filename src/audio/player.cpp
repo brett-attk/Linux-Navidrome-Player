@@ -4,10 +4,13 @@
 #include "util/log.hpp"
 #include "util/safe.hpp"
 
+#include <gst/controller/gstdirectcontrolbinding.h>
+#include <gst/controller/gstinterpolationcontrolsource.h>
 #include <gst/gst.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <atomic>
 #include <cctype>
 #include <filesystem>
@@ -104,7 +107,55 @@ Player::Player() {
     configure_network_buffering();
     build_audio_filter();
     build_audio_sink();
+    if (audio_sink_ && GST_IS_BIN(audio_sink_)) {
+      // Borrowed: the bin keeps it alive as long as the pipeline.
+      GstElement* out = gst_bin_get_by_name(GST_BIN(audio_sink_), "real-sink");
+      if (out) {
+        output_sink_ = out;
+        gst_object_unref(out);
+      }
+    }
+    // Gapless: runs on a streaming thread near the end of each track.
+    g_signal_connect_data(
+        pipeline_, "about-to-finish",
+        G_CALLBACK(+[](GstElement*, gpointer user_data) {
+          auto* d = static_cast<WatchContext*>(user_data);
+          if (d->alive && d->alive->load() && d->self) {
+            d->self->on_about_to_finish();
+          }
+        }),
+        new WatchContext{this, alive_},
+        +[](gpointer p, GClosure*) { delete static_cast<WatchContext*>(p); },
+        G_CONNECT_DEFAULT);
   }
+}
+
+void Player::on_about_to_finish() {
+  std::string uri;
+  {
+    std::lock_guard<std::mutex> lock(next_uri_mu_);
+    if (next_uri_.empty()) {
+      return;  // no next track: this one ends with EOS
+    }
+    uri.swap(next_uri_);
+    handed_off_tag_ = std::move(next_tag_);
+    next_tag_.clear();
+  }
+  // Never log the URI — Subsonic stream URLs embed auth tokens.
+  util::log_info("playback", "about-to-finish queued next track (gapless)");
+  next_uri_used_ = true;
+  g_object_set(pipeline_, "uri", uri.c_str(), nullptr);
+}
+
+void Player::set_next_uri(std::string uri, std::string tag) {
+  std::lock_guard<std::mutex> lock(next_uri_mu_);
+  next_uri_ = std::move(uri);
+  next_tag_ = next_uri_.empty() ? std::string{} : std::move(tag);
+}
+
+bool Player::has_next_uri() const {
+  std::lock_guard<std::mutex> lock(next_uri_mu_);
+  return !next_uri_.empty();
 }
 
 void Player::configure_network_buffering() {
@@ -132,7 +183,9 @@ Player::~Player() {
   progress_cb_ = {};
   eos_cb_ = {};
   error_cb_ = {};
+  track_started_cb_ = {};
   stop();
+  clear_fade();
   if (tick_id_) {
     g_source_remove(tick_id_);
     tick_id_ = 0;
@@ -158,15 +211,166 @@ Player::~Player() {
   }
   equalizer_ = nullptr;
   audio_sink_ = nullptr;
+  output_sink_ = nullptr;
+  fade_volume_ = nullptr;
 }
 
 void Player::build_audio_filter() {
-  equalizer_ = gst_element_factory_make("equalizer-10bands", "eq");
-  if (!equalizer_) {
+  // EQ, then the fade gain the crossfade ramps. Either may be missing; the
+  // other still works.
+  auto* eq = gst_element_factory_make("equalizer-10bands", "eq");
+  auto* fade = gst_element_factory_make("volume", "fade-volume");
+  if (eq && fade) {
+    auto* bin = gst_bin_new("radio-filter");
+    gst_bin_add_many(GST_BIN(bin), eq, fade, nullptr);
+    GstPad* in = gst_element_get_static_pad(eq, "sink");
+    GstPad* out = gst_element_get_static_pad(fade, "src");
+    if (gst_element_link(eq, fade) && in && out) {
+      gst_element_add_pad(bin, gst_ghost_pad_new("sink", in));
+      gst_element_add_pad(bin, gst_ghost_pad_new("src", out));
+      equalizer_ = eq;
+      fade_volume_ = fade;
+      g_object_set(pipeline_, "audio-filter", bin, nullptr);
+    } else {
+      gst_object_unref(bin);
+      eq = gst_element_factory_make("equalizer-10bands", "eq");
+      fade = nullptr;
+    }
+    if (in) {
+      gst_object_unref(in);
+    }
+    if (out) {
+      gst_object_unref(out);
+    }
+  }
+  if (!equalizer_ && !fade_volume_) {
+    if (eq) {
+      equalizer_ = eq;
+      g_object_set(pipeline_, "audio-filter", eq, nullptr);
+    } else if (fade) {
+      fade_volume_ = fade;
+      g_object_set(pipeline_, "audio-filter", fade, nullptr);
+    }
+  }
+  if (!fade_volume_) {
+    util::log_warn("playback", "fade-volume element missing; crossfade off");
+  }
+  apply_eq_to_element();
+}
+
+bool Player::set_fade_ramp(std::int64_t start_stream_ns, std::int64_t length_ns,
+                           bool fade_in) {
+  if (!fade_volume_ || length_ns <= 0) {
+    return false;
+  }
+  clear_fade(fade_in ? 0.0 : 1.0);
+  GstControlSource* cs = gst_interpolation_control_source_new();
+  g_object_set(cs, "mode", GST_INTERPOLATION_MODE_LINEAR, nullptr);
+  auto* tv = GST_TIMED_VALUE_CONTROL_SOURCE(cs);
+  const std::int64_t start = std::max<std::int64_t>(0, start_stream_ns);
+  // Hold the starting level from the top of the stream up to the ramp.
+  gst_timed_value_control_source_set(tv, 0, fade_in ? 0.0 : 1.0);
+  constexpr int kSteps = 24;  // linear segments approximating sin/cos
+  for (int i = 0; i <= kSteps; ++i) {
+    const double x = static_cast<double>(i) / kSteps;
+    const double gain = fade_in ? std::sin(x * M_PI / 2.0) : std::cos(x * M_PI / 2.0);
+    const auto t = static_cast<GstClockTime>(start + static_cast<std::int64_t>(
+                                                         x * static_cast<double>(length_ns)));
+    gst_timed_value_control_source_set(tv, t, gain);
+  }
+  GstControlBinding* binding = gst_direct_control_binding_new_absolute(
+      GST_OBJECT(fade_volume_), "volume", cs);
+  gst_object_unref(cs);  // the binding holds it
+  if (!binding) {
+    return false;
+  }
+  gst_object_ref(binding);  // ours, until clear_fade()
+  gst_object_add_control_binding(GST_OBJECT(fade_volume_), binding);
+  fade_binding_ = binding;
+  return true;
+}
+
+void Player::clear_fade(double level) {
+  if (!fade_volume_) {
     return;
   }
-  g_object_set(pipeline_, "audio-filter", equalizer_, nullptr);
-  apply_eq_to_element();
+  if (fade_binding_) {
+    gst_object_remove_control_binding(GST_OBJECT(fade_volume_),
+                                      static_cast<GstControlBinding*>(fade_binding_));
+    gst_object_unref(fade_binding_);
+    fade_binding_ = nullptr;
+  }
+  g_object_set(fade_volume_, "volume", std::clamp(level, 0.0, 1.0), nullptr);
+}
+
+double Player::fade_value_at(std::int64_t stream_ns) const {
+  if (!fade_volume_ || !fade_binding_) {
+    return fade_level();
+  }
+  GValue* v = gst_control_binding_get_value(
+      static_cast<GstControlBinding*>(fade_binding_),
+      static_cast<GstClockTime>(std::max<std::int64_t>(0, stream_ns)));
+  if (!v) {
+    return fade_level();
+  }
+  const double out = g_value_get_double(v);
+  g_value_unset(v);
+  g_free(v);
+  return out;
+}
+
+double Player::fade_level() const {
+  if (!fade_volume_) {
+    return 1.0;
+  }
+  gdouble v = 1.0;
+  g_object_get(fade_volume_, "volume", &v, nullptr);
+  return v;
+}
+
+void Player::preroll_uri(const std::string& uri) {
+  if (!pipeline_ || uri.empty()) {
+    return;
+  }
+  buffering_paused_ = false;
+  stream_filled_ = false;
+  pending_seek_ns_ = -1;
+  known_duration_ns_ = 0;
+  next_uri_used_ = false;
+  util::log_info("playback", "preroll volume=" + std::to_string(volume_));
+  gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_NULL);
+  set_state(State::Stopped);
+  g_object_set(pipeline_, "uri", uri.c_str(), "volume", volume_, nullptr);
+  ensure_bus_and_tick();
+  if (gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_PAUSED) ==
+      GST_STATE_CHANGE_FAILURE) {
+    util::log_error("playback", "preroll failed to reach PAUSED");
+  }
+}
+
+bool Player::prerolled() const {
+  if (!pipeline_) {
+    return false;
+  }
+  GstState current = GST_STATE_VOID_PENDING;
+  GstState pending = GST_STATE_VOID_PENDING;
+  const GstStateChangeReturn ret =
+      gst_element_get_state(GST_ELEMENT(pipeline_), &current, &pending, 0);
+  return ret == GST_STATE_CHANGE_SUCCESS && current == GST_STATE_PAUSED &&
+         pending == GST_STATE_VOID_PENDING;
+}
+
+void Player::start_prerolled() {
+  if (pipeline_) {
+    gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_PLAYING);
+  }
+}
+
+void Player::sync_started_state() {
+  if (pipeline_ && state_ != State::Playing) {
+    ensure_bus_and_tick();
+    set_state(State::Playing);
+  }
 }
 
 void Player::build_audio_sink() {
@@ -269,6 +473,9 @@ void Player::set_progress_callback(ProgressCb cb) {
 }
 void Player::set_eos_callback(EosCb cb) { eos_cb_ = std::move(cb); }
 void Player::set_error_callback(ErrorCb cb) { error_cb_ = std::move(cb); }
+void Player::set_track_started_callback(TrackStartedCb cb) {
+  track_started_cb_ = std::move(cb);
+}
 
 void Player::set_state(State state) {
   state_ = state;
@@ -347,6 +554,7 @@ bool Player::on_bus_message(void* message_ptr) {
                                      " duration_ns=" +
                                      std::to_string(duration_ns()));
       buffering_paused_ = false;
+      stream_filled_ = false;
       set_state(State::Stopped);
       if (eos_cb_) {
         util::invoke_nothrow(eos_cb_);
@@ -361,13 +569,27 @@ bool Player::on_bus_message(void* message_ptr) {
       if (percent < 100) {
         if (state_ == State::Playing && !buffering_paused_) {
           buffering_paused_ = true;
-          util::log_warn("playback",
-                         "buffering percent=" + std::to_string(percent) +
-                             " position_ns=" + std::to_string(position_ns()) +
-                             " duration_ns=" + std::to_string(duration_ns()));
+          const std::int64_t heard = output_position_ns();
+          const std::string detail = "percent=" + std::to_string(percent) +
+                                     " position_ns=" + std::to_string(heard) +
+                                     " duration_ns=" + std::to_string(duration_ns());
+          if (stream_filled_ && heard - filled_at_ns_ > kUnderrunPlayedNs) {
+            // The buffer had filled and music was heard since: the network
+            // fell behind and playback stops until it refills. (At stream
+            // start playbin reports 100 % and then drops back before any
+            // audio plays; that is the normal fill and is not counted.)
+            util::log_warn("playback", "underrun: buffering mid-track " + detail);
+          } else {
+            // Filling up at the start of a stream (or after a seek): normal.
+            util::log_info("playback", "buffering " + detail);
+          }
           gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_PAUSED);
         }
-      } else if (buffering_paused_) {
+      } else if (!stream_filled_ || buffering_paused_) {
+        stream_filled_ = true;
+        filled_at_ns_ = std::max<std::int64_t>(output_position_ns(), 0);
+      }
+      if (percent >= 100 && buffering_paused_) {
         buffering_paused_ = false;
         util::log_info("playback", "buffering complete position_ns=" +
                                        std::to_string(position_ns()));
@@ -410,6 +632,7 @@ bool Player::on_bus_message(void* message_ptr) {
       g_free(debug);
       util::log_error("gst", msg);
       buffering_paused_ = false;
+      stream_filled_ = false;
       set_state(State::Stopped);
       if (error_cb_) {
         util::invoke_nothrow(error_cb_, msg);
@@ -437,6 +660,21 @@ bool Player::on_bus_message(void* message_ptr) {
     }
     case GST_MESSAGE_ASYNC_DONE:
       apply_pending_seek();
+      break;
+    case GST_MESSAGE_STREAM_START:
+      stream_filled_ = false;  // a new stream starts filling
+      if (next_uri_used_.exchange(false)) {
+        known_duration_ns_ = 0;  // the queued track is playing now
+        std::string tag;
+        {
+          std::lock_guard<std::mutex> lock(next_uri_mu_);
+          tag.swap(handed_off_tag_);
+        }
+        util::log_info("playback", "stream-start queued track (gapless) tag=" + tag);
+        if (track_started_cb_) {
+          util::invoke_nothrow(track_started_cb_, tag);
+        }
+      }
       break;
     default:
       break;
@@ -542,8 +780,10 @@ void Player::play_uri(const std::string& uri, std::int64_t start_position_ns) {
   }
 
   buffering_paused_ = false;
+  stream_filled_ = false;
   pending_seek_ns_ = start_position_ns;
   known_duration_ns_ = 0;  // a new track; never report the old length
+  next_uri_used_ = false;
   // Never log the URI — Subsonic stream URLs embed auth tokens.
   util::log_info("playback",
                  "play_uri start_ns=" + std::to_string(start_position_ns) +
@@ -593,8 +833,10 @@ void Player::stop() {
     util::log_info("playback", "stop");
   }
   buffering_paused_ = false;
+  stream_filled_ = false;
   pending_seek_ns_ = -1;
   known_duration_ns_ = 0;
+  next_uri_used_ = false;
   gst_element_set_state(GST_ELEMENT(pipeline_), GST_STATE_NULL);
   set_state(State::Stopped);
 }
@@ -618,6 +860,7 @@ void Player::seek_ns(std::int64_t position_ns) {
                      (state_ == State::Playing
                           ? "playing"
                           : state_ == State::Paused ? "paused" : "stopped"));
+  stream_filled_ = false;  // refilling after a seek is expected
   if (state_ == State::Stopped) {
     pending_seek_ns_ = position_ns;
     return;
@@ -721,6 +964,18 @@ std::int64_t Player::position_ns() const {
   if (!gst_element_query_position(GST_ELEMENT(pipeline_), GST_FORMAT_TIME,
                                   &pos)) {
     return 0;
+  }
+  return pos;
+}
+
+std::int64_t Player::output_position_ns() const {
+  if (!output_sink_) {
+    return position_ns();
+  }
+  gint64 pos = 0;
+  if (!gst_element_query_position(GST_ELEMENT(output_sink_), GST_FORMAT_TIME, &pos) ||
+      pos < 0) {
+    return -1;  // briefly unknown; never fall back to the early pipeline answer
   }
   return pos;
 }

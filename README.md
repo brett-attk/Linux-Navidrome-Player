@@ -137,6 +137,9 @@ cmake --build build -j"$(nproc)"
 # OpenGL ES 3.0, e.g. ARM boards) and fall back to Cairo when GL is
 # unsupported or fails. To force Cairo:
 ./build/radio-player --no-opengl-home-fx
+
+# DJ mode (the DJ button and Ctrl+D) is only offered with:
+./build/radio-player --dj-mode
 ```
 
 To install it into your user app menu (Activities / launcher) with the retro radio icon, see [§7 Install so it appears with your other apps](#7-install-so-it-appears-with-your-other-apps).
@@ -167,7 +170,11 @@ The player writes an async, rotating log for bug reports and root-cause analysis
 
 - **Levels:** `DEBUG`, `INFO`, `WARN`, `ERROR` (default minimum: `INFO`)
 - **Format:** `<utc> [<LEVEL>] [<category>] <message>` with `key=value` fields
-- **Categories:** `app`, `ui`, `playback`, `queue`, `http`, `library`, `session`, `config`, `gst`
+- **Categories:** `app`, `ui`, `playback`, `queue`, `http`, `library`, `session`, `config`, `gst`, `transport`, `dj`, `perf`
+  - `transport`: track changes (gapless switch, crossfade preroll/start/end, `gap:` warnings when a change was audible)
+  - `dj`: the DJ window (opened/closed, browse, search by query length only, every queue edit with positions and song ids)
+  - `perf`: main-loop watchdog. `main loop stalled ms=… context=…` names the last UI action when the GTK main thread was blocked for 250 ms or more
+  - `playback`: `underrun:` warnings mean the music paused mid-track to refill its network buffer
 - **Verbosity:** set `RADIO_LOG_LEVEL=debug|info|warn|error` before launching
 - **Secrets:** passwords, auth tokens, and full stream/API URLs are never logged
 
@@ -200,7 +207,7 @@ ctest --test-dir build --output-on-failure
 There are two test binaries:
 
 - `radio-tests`: everything below the UI (Subsonic client, library sync, lyrics, playback, config, logging). Network tests talk to a small HTTP server inside the test process, and playback goes to a silent GStreamer `fakesink`, so nothing needs a real server or sound card.
-- `radio-ui-tests`: the GTK side, including the whole main window against a fake Navidrome (browse, play, rate, lyrics, karaoke, mini mode, shutdown), every beat visual with Cairo and OpenGL, and the dialogs. It re-runs itself inside a private Xvfb server, so no windows appear on your desktop. Without `xvfb-run` (package `xvfb`) it is skipped. Any GTK warning or critical fails the test.
+- `radio-ui-tests`: the GTK side, including the whole main window against a fake Navidrome (browse, play, rate, lyrics, karaoke, mini mode, shutdown), the DJ window (search, browse, add, drag-and-drop, remove, timing, crossfade, EQ, and a 5,000-song queue that must stay within a main-thread time budget), every beat visual with Cairo and OpenGL, and the dialogs. It re-runs itself inside a private Xvfb server, so no windows appear on your desktop. Without `xvfb-run` (package `xvfb`) it is skipped. Any GTK warning or critical fails the test.
 
 Run one directly, optionally filtered by name:
 
@@ -222,7 +229,7 @@ python3 scripts/coverage.py build-cov --min 78 --min-ui 78
 
 When Claude Code works in this repository, a Stop hook (`.claude/settings.json` → `scripts/ai-test-gate.py`) builds and runs both test binaries in `build-check/` every time it finishes a turn, and sends any failure back to it to fix. Once the tests pass it also rebuilds the app in `build/` (`build/radio-player`), so it is ready to run without building it yourself. It is skipped when no file under `src/`, `tests/` or `CMakeLists.txt` changed since the last passing run.
 
-Random UI clicks against a live window (needs a graphical session, and Radio Player must not already be running). The script prints a seed you can pass back to replay a failure. It restores `~/.config/radio-player/config.json` and `session.json` when it finishes.
+Random UI clicks against a live window (needs a graphical session, and Radio Player must not already be running). The script prints a seed you can pass back to replay a failure. It restores `~/.config/radio-player/config.json` and `session.json` when it finishes. It launches the app with `--dj-mode`, opens the DJ window and works the queue from there (search, tabs, rows, transport, crossfade, EQ, shuffle/clear up next, fast bursts), leaving it open some of the time while it clicks the main window. Besides crashes and GTK errors, a run fails on a playback interruption: a `gap:` between tracks, a mid-track `underrun:`, or a main-loop stall of 500 ms or more (shorter stalls are listed at the end). `--no-dj` launches without DJ mode and fails if a DJ button appears.
 
 ```bash
 python3 scripts/chaos-monkey.py
@@ -321,6 +328,8 @@ gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || tr
 - Browse by **artist** (and albums within an artist); Home rows also open albums directly
 - Playback controls: previous / play-pause / next, seek bar, volume
 - Play queue with **shuffle** and **repeat** (off, all songs, or one song)
+- **DJ mode** (start with `--dj-mode`; then the **DJ** button in the header, or **Ctrl+D**; without the flag neither is there): a separate window just for the queue, which can sit on another monitor while the main window keeps playing. Every artist, album and song row (and each queued song) shows a small cover, loaded and decoded in the background so scrolling stays smooth. Search the library or browse artists, starred songs and random picks, then double-click, drag, or right-click a song or album (**Play now**, **Play next**, **Add to queue**). Drag rows in **Up next** to reorder them; right-click a row (or press **Delete**) to remove it. The buttons under each list (**Open**, **Play next**, **Add to queue**; **Play now**, **Move to top**, **Remove**) do the same for the selected row, from the keyboard or a screen reader. **Shuffle up next** and **Clear up next** leave the current song alone. The header shows how many songs are left, their total time and the clock time the queue ends, and each row shows when it will start. Previous / play-pause / next and the song time sit over the queue, under **Now playing**; crossfade and **EQ** are in the bar at the top. Adding never starts playback: if nothing is queued, the first song you add waits as the current song until you press play. Closing the DJ window never stops playback
+- **Gapless and crossfade**: songs follow each other with no gap by default. In the DJ window set **Crossfade** to 1–12 seconds to fade each song into the next (equal-power curves inside GStreamer, timed by a worker thread, so a busy UI can't delay or stretch a fade). Songs no longer than twice the fade still change over back to back with no gap. The setting is remembered
 - **Favorites** and **1–5 star ratings** saved back to your Navidrome account
 - Listening reports to the server (see [scrobbling](#how-listening-is-recorded-on-the-server-scrobbling) above) so play history stays accurate
 - Album art cached on disk for about two weeks so covers load quickly next time
@@ -338,12 +347,12 @@ gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || tr
 
 ```text
 src/                 Application source code
-  audio/             GStreamer playback, EQ, beat-level analysis
-  ui/                GTK windows (including Home beat stage)
+  audio/             GStreamer playback, two-deck gapless/crossfade transport, EQ, beat-level analysis
+  ui/                GTK windows (including Home beat stage and the DJ window)
   queue/             Play queue / shuffle / repeat
   subsonic/          Navidrome / Subsonic API client
   lyrics/            Lyrics store, LRC parse, LRCLIB fetch, background service
-  util/              Shared helpers (logging, scrobble rules, safe callbacks)
+  util/              Shared helpers (logging, scrobble rules, safe callbacks, main-loop watchdog)
 tests/               Unit tests (radio-tests); tests/ui/ holds the GTK tests (radio-ui-tests)
 scripts/             CLI tools (chaos-monkey.py randomly clicks the live app)
 data/icons/          Application icon

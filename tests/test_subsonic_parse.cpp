@@ -10,6 +10,7 @@ using radio::subsonic::parse_annotations;
 using radio::subsonic::parse_api_error;
 using radio::subsonic::parse_artist;
 using radio::subsonic::parse_array_or_object;
+using radio::subsonic::parse_search3;
 using radio::subsonic::parse_song;
 
 TEST(SubsonicParse, song_fields_and_annotations) {
@@ -109,4 +110,28 @@ TEST(SubsonicParse, array_or_object) {
       json{{"id", "9"}, {"title", "Solo"}}, parse_song);
   CHECK_EQ(one.size(), 1u);
   CHECK_EQ(one[0].id, std::string("9"));
+}
+
+TEST(SubsonicParse, search3_arrays_single_objects_and_missing_parts) {
+  const auto full = json::parse(R"({"subsonic-response":{"status":"ok",
+    "searchResult3":{
+      "artist":[{"id":"ar1","name":"Band A"},{"id":"ar2","name":"Band B"}],
+      "album":{"id":"al1","name":"First","artist":"Band A"},
+      "song":[{"id":"s1","title":"One","duration":61},
+              {"id":"s2","title":"Two","duration":62}]}}})");
+  const auto r = parse_search3(full);
+  CHECK_EQ(r.artists.size(), 2u);
+  CHECK_EQ(r.artists[1].name, std::string("Band B"));
+  CHECK_EQ(r.albums.size(), 1u);  // one object, not an array
+  CHECK_EQ(r.albums[0].id, std::string("al1"));
+  CHECK_EQ(r.songs.size(), 2u);
+  CHECK_EQ(r.songs[1].duration, 62);
+
+  const auto empty = parse_search3(
+      json::parse(R"({"subsonic-response":{"status":"ok","searchResult3":{}}})"));
+  CHECK_TRUE(empty.artists.empty());
+  CHECK_TRUE(empty.albums.empty());
+  CHECK_TRUE(empty.songs.empty());
+  const auto none = parse_search3(json::parse(R"({"subsonic-response":{}})"));
+  CHECK_TRUE(none.songs.empty());
 }

@@ -14,7 +14,8 @@
 namespace radio::ui {
 namespace {
 
-constexpr std::size_t kMemoryCacheLimit = 256;
+// Main-window tiles plus the DJ window's small row covers.
+constexpr std::size_t kMemoryCacheLimit = 512;
 
 // Simple LRU (Least Recently Used) cache for decoded cover textures.
 // - `order` is newest-first keys
@@ -146,6 +147,19 @@ GdkTexture* texture_from_bytes(const std::vector<unsigned char>& bytes,
   }
 }
 
+// The cover an image last asked for. A download that finishes after the
+// image moved on to another cover (quick song changes) must not overwrite it.
+constexpr const char* kWantedKey = "cover-loader-wanted";
+
+void set_wanted(GtkImage* image, const std::string& cover_id) {
+  g_object_set_data_full(G_OBJECT(image), kWantedKey, g_strdup(cover_id.c_str()), g_free);
+}
+
+bool still_wanted(GtkImage* image, const std::string& cover_id) {
+  const auto* id = static_cast<const char*>(g_object_get_data(G_OBJECT(image), kWantedKey));
+  return id != nullptr && cover_id == id;
+}
+
 bool set_image_texture(GtkImage* image, GdkTexture* texture) {
   if (!image || !texture || !GTK_IS_IMAGE(image)) {
     return false;
@@ -161,6 +175,7 @@ bool CoverLoader::apply_cached(GtkImage* image, const std::string& cover_id,
   if (!image || cover_id.empty() || !GTK_IS_IMAGE(image)) {
     return false;
   }
+  set_wanted(image, cover_id);
 
   if (GdkTexture* cached = memory_get(cover_id, display_px)) {
     const bool ok = set_image_texture(image, cached);
@@ -188,6 +203,7 @@ void CoverLoader::load_async(GtkImage* image, subsonic::Client& client,
   if (!image || cover_id.empty() || !GTK_IS_IMAGE(image)) {
     return;
   }
+  set_wanted(image, cover_id);
   // Keep the GtkImage alive until the HTTP callback finishes. Home tiles can
   // be destroyed/rebuilt while a cover download is still in flight.
   g_object_ref(image);
@@ -210,13 +226,36 @@ void CoverLoader::load_async(GtkImage* image, subsonic::Client& client,
             return;
           }
           memory_put(cover_id, display_px, texture);
-          set_image_texture(image, texture);
+          if (still_wanted(image, cover_id)) {
+            set_image_texture(image, texture);
+          }
           g_object_unref(texture);
         } catch (...) {
           // Keep UI alive on decode/cache failures.
         }
         release();
       });
+}
+
+void CoverLoader::show_placeholder(GtkImage* image, const char* icon_name) {
+  if (!image || !GTK_IS_IMAGE(image)) {
+    return;
+  }
+  set_wanted(image, "");  // a pending download must not replace this
+  gtk_image_set_from_icon_name(image, icon_name);
+}
+
+GdkTexture* CoverLoader::memory_texture(const std::string& cover_id, int display_px) {
+  return cover_id.empty() ? nullptr : memory_get(cover_id, display_px);
+}
+
+void CoverLoader::remember(const std::string& cover_id, int display_px,
+                           GdkTexture* texture) {
+  memory_put(cover_id, display_px, texture);
+}
+
+GdkTexture* CoverLoader::decode(const std::vector<unsigned char>& bytes, int display_px) {
+  return texture_from_bytes(bytes, display_px);
 }
 
 void CoverLoader::load(GtkImage* image, subsonic::Client& client,

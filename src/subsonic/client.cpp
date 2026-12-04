@@ -290,6 +290,56 @@ void Client::request_text(const std::string& url, JsonHandler handler) {
   g_object_unref(msg);
 }
 
+void Client::request_parsed_off_main(const std::string& url,
+                                     WorkerParseFn parse, DoneCb deliver) {
+  request_text(
+      url, [parse = std::move(parse), deliver = std::move(deliver),
+            alive = alive_](const std::string& body,
+                            std::optional<ClientError> transport) mutable {
+        if (transport) {
+          util::invoke_nothrow(deliver, transport);
+          return;
+        }
+        struct Job {
+          std::string body;
+          WorkerParseFn parse;
+          DoneCb deliver;
+          std::shared_ptr<std::atomic<bool>> alive;
+          std::optional<ClientError> error;
+        };
+        auto* job = new Job{body, std::move(parse), std::move(deliver),
+                            std::move(alive), std::nullopt};
+        // The completion callback runs on this (main) thread's context.
+        GTask* task = g_task_new(
+            nullptr, nullptr,
+            +[](GObject*, GAsyncResult* result, gpointer user_data) {
+              std::unique_ptr<Job> done(static_cast<Job*>(user_data));
+              g_task_propagate_boolean(G_TASK(result), nullptr);
+              if (!done->alive || !done->alive->load()) {
+                return;
+              }
+              util::invoke_nothrow(done->deliver, done->error);
+            },
+            job);
+        g_task_set_task_data(task, job, nullptr);  // Job freed by the callback
+        g_task_run_in_thread(
+            task, +[](GTask* t, gpointer, gpointer task_data, GCancellable*) {
+              auto* work = static_cast<Job*>(task_data);
+              try {
+                work->error = work->parse(work->body);
+              } catch (const std::exception& ex) {
+                work->error = ClientError{ex.what()};
+              } catch (...) {
+                work->error = ClientError{"Invalid JSON"};
+              }
+              work->body.clear();
+              work->body.shrink_to_fit();
+              g_task_return_boolean(t, TRUE);
+            });
+        g_object_unref(task);
+      });
+}
+
 void Client::request_bytes(const std::string& url, BytesCb handler) {
   if (url.empty() || session_ == nullptr) {
     util::invoke_nothrow(
@@ -403,42 +453,35 @@ void Client::get_artists(ArtistsCb cb) {
         std::optional<ClientError>{ClientError{"Not connected to a server"}});
     return;
   }
-  request_text(
+  // The artist index can be thousands of entries: parse it off the main thread.
+  auto artists = std::make_shared<std::vector<Artist>>();
+  request_parsed_off_main(
       api_url("getArtists"),
-      [cb = std::move(cb)](const std::string& body,
-                           std::optional<ClientError> transport) mutable {
-        if (transport) {
-          util::invoke_nothrow(cb, std::vector<Artist>{}, transport);
-          return;
+      [artists](const std::string& body) -> std::optional<ClientError> {
+        const auto root = json::parse(body);
+        if (auto err = parse_api_error(root)) {
+          return err;
         }
-        try {
-          const auto root = json::parse(body);
-          if (auto err = parse_api_error(root)) {
-            util::invoke_nothrow(cb, std::vector<Artist>{}, err);
-            return;
-          }
-          std::vector<Artist> artists;
-          const auto& index = child(child(child(root, "subsonic-response"), "artists"), "index");
-          if (index.is_array()) {
-            for (const auto& letter : index) {
-              if (!letter.contains("artist")) {
-                continue;
-              }
-              auto batch =
-                  parse_array_or_object<Artist>(child(letter, "artist"), parse_artist);
-              artists.insert(artists.end(), batch.begin(), batch.end());
+        const auto& index =
+            child(child(child(root, "subsonic-response"), "artists"), "index");
+        if (index.is_array()) {
+          for (const auto& letter : index) {
+            if (!letter.contains("artist")) {
+              continue;
             }
+            auto batch =
+                parse_array_or_object<Artist>(child(letter, "artist"), parse_artist);
+            artists->insert(artists->end(), std::make_move_iterator(batch.begin()),
+                            std::make_move_iterator(batch.end()));
           }
-          util::invoke_nothrow(cb, std::move(artists), std::nullopt);
-        } catch (const std::exception& ex) {
-          util::invoke_nothrow(
-              cb, std::vector<Artist>{},
-              std::optional<ClientError>{ClientError{ex.what()}});
-        } catch (...) {
-          util::invoke_nothrow(
-              cb, std::vector<Artist>{},
-              std::optional<ClientError>{ClientError{"Invalid JSON"}});
         }
+        return std::nullopt;
+      },
+      [artists, cb = std::move(cb)](std::optional<ClientError> err) mutable {
+        if (err) {
+          artists->clear();
+        }
+        util::invoke_nothrow(cb, std::move(*artists), err);
       });
 }
 
@@ -491,38 +534,59 @@ void Client::get_album_list(const std::string& type, int size, int offset,
   }
   const int safe_size = std::max(1, std::min(size, 500));
   const int safe_offset = std::max(0, offset);
-  request_text(
+  auto albums = std::make_shared<std::vector<Album>>();
+  request_parsed_off_main(
       api_url("getAlbumList2",
               {{"type", type},
                {"size", std::to_string(safe_size)},
                {"offset", std::to_string(safe_offset)}}),
-      [cb = std::move(cb)](const std::string& body,
-                           std::optional<ClientError> transport) mutable {
-        if (transport) {
-          util::invoke_nothrow(cb, std::vector<Album>{}, transport);
-          return;
+      [albums](const std::string& body) -> std::optional<ClientError> {
+        const auto root = json::parse(body);
+        if (auto err = parse_api_error(root)) {
+          return err;
         }
-        try {
-          const auto root = json::parse(body);
-          if (auto err = parse_api_error(root)) {
-            util::invoke_nothrow(cb, std::vector<Album>{}, err);
-            return;
-          }
-          std::vector<Album> albums;
-          const auto& list = child(child(root, "subsonic-response"), "albumList2");
-          if (list.contains("album")) {
-            albums = parse_array_or_object<Album>(child(list, "album"), parse_album);
-          }
-          util::invoke_nothrow(cb, std::move(albums), std::nullopt);
-        } catch (const std::exception& ex) {
-          util::invoke_nothrow(
-              cb, std::vector<Album>{},
-              std::optional<ClientError>{ClientError{ex.what()}});
-        } catch (...) {
-          util::invoke_nothrow(
-              cb, std::vector<Album>{},
-              std::optional<ClientError>{ClientError{"Invalid JSON"}});
+        const auto& list = child(child(root, "subsonic-response"), "albumList2");
+        if (list.contains("album")) {
+          *albums = parse_array_or_object<Album>(child(list, "album"), parse_album);
         }
+        return std::nullopt;
+      },
+      [albums, cb = std::move(cb)](std::optional<ClientError> err) mutable {
+        if (err) {
+          albums->clear();
+        }
+        util::invoke_nothrow(cb, std::move(*albums), err);
+      });
+}
+
+void Client::search3(const std::string& query, int artist_count,
+                     int album_count, int song_count, SearchCb cb) {
+  if (!configured() || query.empty()) {
+    util::invoke_nothrow(
+        cb, SearchResult{},
+        std::optional<ClientError>{ClientError{"Invalid search request"}});
+    return;
+  }
+  auto clamp = [](int n) { return std::to_string(std::max(0, std::min(n, 500))); };
+  auto result = std::make_shared<SearchResult>();
+  request_parsed_off_main(
+      api_url("search3", {{"query", query},
+                          {"artistCount", clamp(artist_count)},
+                          {"albumCount", clamp(album_count)},
+                          {"songCount", clamp(song_count)}}),
+      [result](const std::string& body) -> std::optional<ClientError> {
+        const auto root = json::parse(body);
+        if (auto err = parse_api_error(root)) {
+          return err;
+        }
+        *result = parse_search3(root);
+        return std::nullopt;
+      },
+      [result, cb = std::move(cb)](std::optional<ClientError> err) mutable {
+        if (err) {
+          *result = SearchResult{};
+        }
+        util::invoke_nothrow(cb, std::move(*result), err);
       });
 }
 

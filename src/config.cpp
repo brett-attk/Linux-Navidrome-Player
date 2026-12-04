@@ -2,6 +2,7 @@
 
 #include "util/log.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -94,6 +95,7 @@ AppConfig ConfigStore::load() {
     cfg.password = field_or<std::string>(j, "password", "");
     cfg.volume = field_or(j, "volume", 0.8);
     cfg.minimal_player = field_or(j, "minimal_player", false);
+    cfg.crossfade_seconds = std::clamp(field_or(j, "crossfade_seconds", 0), 0, 12);
     if (j.contains("eq")) {
       cfg.eq = eq_from_json(j["eq"]);
     }
@@ -121,6 +123,7 @@ bool ConfigStore::save(const AppConfig& config) {
         {"password", config.password},
         {"volume", config.volume},
         {"minimal_player", config.minimal_player},
+        {"crossfade_seconds", config.crossfade_seconds},
         {"eq", eq_to_json(config.eq)},
     };
 

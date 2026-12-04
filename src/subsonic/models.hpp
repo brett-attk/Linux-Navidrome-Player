@@ -60,6 +60,13 @@ struct Song {
   Annotations annotations;
 };
 
+// search3 reply: matches in each category, best first.
+struct SearchResult {
+  std::vector<Artist> artists;
+  std::vector<Album> albums;
+  std::vector<Song> songs;
+};
+
 struct Starred {
   std::vector<Artist> artists;
   std::vector<Album> albums;

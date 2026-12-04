@@ -3,6 +3,10 @@
 
 #include "config.hpp"
 #include "session.hpp"
+#include "session_saver.hpp"
+
+#include <chrono>
+#include <thread>
 
 #include <cstdlib>
 #include <filesystem>
@@ -32,6 +36,7 @@ TEST(ConfigStore, save_and_load_roundtrip) {
   cfg.password = "secret";
   cfg.volume = 0.42;
   cfg.minimal_player = true;
+  cfg.crossfade_seconds = 6;
   cfg.eq.enabled = true;
   cfg.eq.preset = "Rock";
   if (const auto* rock = radio::audio::find_eq_preset("Rock")) {
@@ -45,6 +50,7 @@ TEST(ConfigStore, save_and_load_roundtrip) {
   CHECK_EQ(loaded.password, cfg.password);
   CHECK_NEAR(loaded.volume, 0.42, 0.0001);
   CHECK_TRUE(loaded.minimal_player);
+  CHECK_EQ(loaded.crossfade_seconds, 6);
   CHECK_TRUE(loaded.eq.enabled);
   CHECK_EQ(loaded.eq.preset, std::string("Rock"));
   CHECK_NEAR(loaded.eq.gains_db[0], cfg.eq.gains_db[0], 0.0001);
@@ -56,6 +62,7 @@ TEST(ConfigStore, missing_file_returns_defaults) {
   CHECK_TRUE(cfg.server_url.empty());
   CHECK_NEAR(cfg.volume, 0.8, 0.0001);
   CHECK_FALSE(cfg.minimal_player);
+  CHECK_EQ(cfg.crossfade_seconds, 0);
   CHECK_FALSE(cfg.eq.enabled);
 }
 
@@ -109,7 +116,7 @@ TEST(ConfigStore, wrong_types_keep_other_fields) {
   {
     std::ofstream(radio::ConfigStore::path()) << R"({
       "server_url": "http://nas:4533", "volume": "loud", "username": "me",
-      "minimal_player": 1, "password": null,
+      "minimal_player": 1, "password": null, "crossfade_seconds": 99,
       "eq": {"enabled": true, "preset": 7, "bands": [1.5, "x", 3]}})";
   }
   const auto cfg = radio::ConfigStore::load();
@@ -117,6 +124,7 @@ TEST(ConfigStore, wrong_types_keep_other_fields) {
   CHECK_EQ(cfg.username, std::string("me"));
   CHECK_NEAR(cfg.volume, 0.8, 1e-9);
   CHECK_TRUE(cfg.password.empty());
+  CHECK_EQ(cfg.crossfade_seconds, 12);  // clamped
   CHECK_TRUE(cfg.eq.enabled);
   CHECK_EQ(cfg.eq.preset, std::string("Flat"));
   CHECK_NEAR(cfg.eq.gains_db[0], 1.5, 1e-9);
@@ -171,4 +179,44 @@ TEST(SessionStore, corrupt_files_give_an_empty_session) {
   session.repeat = radio::queue::RepeatMode::All;
   CHECK_TRUE(radio::SessionStore::save(session));
   CHECK(radio::SessionStore::load().repeat == radio::queue::RepeatMode::All);
+}
+
+TEST(SessionSaver, writes_latest_off_thread_and_orders_clear) {
+  EnvHome env("radio-sess-async");
+  auto session_with = [](int n) {
+    radio::PlaybackSession s;
+    s.server_url = "http://host:4533";
+    for (int i = 0; i < n; ++i) {
+      s.songs.push_back(make_song(std::to_string(i), "Song " + std::to_string(i)));
+    }
+    s.current = 0;
+    return s;
+  };
+  {
+    radio::SessionSaver saver;
+    // A burst of saves: the last one is what ends up on disk.
+    for (int n = 1; n <= 50; ++n) {
+      saver.save(session_with(n));
+    }
+    saver.flush();
+    CHECK_EQ(radio::SessionStore::load().songs.size(), 50u);
+    CHECK_TRUE(saver.writes() >= 1 && saver.writes() <= 50);
+
+    // A big save returns quickly: the writing happens on the worker.
+    auto big = session_with(5000);
+    const auto t0 = std::chrono::steady_clock::now();
+    saver.save(std::move(big));
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    CHECK_TRUE(ms < 20);
+    // Clear right after: a late save must not bring the session back.
+    saver.clear();
+    saver.flush();
+    CHECK_TRUE(radio::SessionStore::load().songs.empty());
+
+    saver.save(session_with(3));
+  }
+  // Destruction writes what was still pending.
+  CHECK_EQ(radio::SessionStore::load().songs.size(), 3u);
 }

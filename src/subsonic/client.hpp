@@ -33,6 +33,8 @@ class Client {
       std::function<void(std::vector<Song>, std::optional<ClientError>)>;
   using StarredCb =
       std::function<void(Starred, std::optional<ClientError>)>;
+  using SearchCb =
+      std::function<void(SearchResult, std::optional<ClientError>)>;
   using BytesCb =
       std::function<void(std::vector<unsigned char>, std::optional<ClientError>)>;
 
@@ -61,6 +63,10 @@ class Client {
   void get_album_songs(const std::string& album_id, SongsCb cb);
   void get_starred(StarredCb cb);
   void get_random_songs(int size, SongsCb cb);
+  // Subsonic search3: artists, albums and songs matching `query`. Counts
+  // are clamped to 0..500. The reply is parsed off the main thread.
+  void search3(const std::string& query, int artist_count, int album_count,
+               int song_count, SearchCb cb);
   void get_cover_art(const std::string& cover_id, int size, BytesCb cb);
   void scrobble(const std::string& song_id, bool submission);
   void set_starred(const std::string& id, bool starred, DoneCb cb = {});
@@ -85,6 +91,15 @@ class Client {
   using JsonHandler =
       std::function<void(const std::string& body, std::optional<ClientError>)>;
   void request_text(const std::string& url, JsonHandler handler);
+  // Fetches `url`, runs `parse(body)` on a GLib worker thread (large replies
+  // must not stall the main loop, which would starve playback UI), then
+  // calls `deliver` on the calling thread's main context. `parse` returns an
+  // API/JSON error or nullopt; callers pass results through a shared_ptr
+  // both lambdas hold. Nothing is delivered once the Client is gone.
+  using WorkerParseFn =
+      std::function<std::optional<ClientError>(const std::string& body)>;
+  void request_parsed_off_main(const std::string& url, WorkerParseFn parse,
+                               DoneCb deliver);
   void request_bytes(const std::string& url, BytesCb handler);
   bool ensure_ready(DoneCb* done_cb = nullptr);
 

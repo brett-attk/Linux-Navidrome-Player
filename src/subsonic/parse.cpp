@@ -92,4 +92,13 @@ std::optional<ClientError> parse_api_error(const nlohmann::json& root) {
   return err;
 }
 
+SearchResult parse_search3(const nlohmann::json& root) {
+  SearchResult out;
+  const auto& result = child(child(root, "subsonic-response"), "searchResult3");
+  out.artists = parse_array_or_object<Artist>(child(result, "artist"), parse_artist);
+  out.albums = parse_array_or_object<Album>(child(result, "album"), parse_album);
+  out.songs = parse_array_or_object<Song>(child(result, "song"), parse_song);
+  return out;
+}
+
 }  // namespace radio::subsonic

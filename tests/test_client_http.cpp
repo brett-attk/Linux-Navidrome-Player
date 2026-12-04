@@ -444,3 +444,98 @@ TEST(ClientHttp, ok_without_payload_gives_empty_results_not_a_crash) {
     CHECK_EQ(total, static_cast<std::size_t>(0));
   }
 }
+
+TEST(ClientHttp, search3_sends_encoded_query_and_clamped_counts) {
+  FakeHttpServer server(routes({{"search3", ok_json(R"("searchResult3":{
+      "artist":{"id":"ar1","name":"AC/DC"},
+      "album":[{"id":"al1","name":"Live"}],
+      "song":[{"id":"s1","title":"Thunder"},{"id":"s2","title":"Back"}]})")}}));
+  auto client = client_for(server);
+  bool done = false;
+  radio::subsonic::SearchResult result;
+  std::optional<ClientError> error;
+  GThread* delivered_on = nullptr;
+  client->search3("AC/DC & co", 5, 9999, -3,
+                  [&](radio::subsonic::SearchResult r,
+                      std::optional<ClientError> err) {
+                    result = std::move(r);
+                    error = err;
+                    delivered_on = g_thread_self();
+                    done = true;
+                  });
+  CHECK_TRUE(pump_until([&] { return done; }));
+  CHECK_FALSE(error.has_value());
+  // Parsed on a worker, delivered back on the calling (main) thread.
+  CHECK(delivered_on == g_thread_self());
+  CHECK_EQ(result.artists.size(), 1u);
+  CHECK_EQ(result.artists[0].name, std::string("AC/DC"));
+  CHECK_EQ(result.albums.size(), 1u);
+  CHECK_EQ(result.songs.size(), 2u);
+  const auto requests = server.requests();
+  CHECK_EQ(requests.size(), 1u);
+  const auto& q = requests.at(0).query;
+  CHECK_EQ(q.at("query"), std::string("AC/DC & co"));
+  CHECK_EQ(q.at("artistCount"), std::string("5"));
+  CHECK_EQ(q.at("albumCount"), std::string("500"));
+  CHECK_EQ(q.at("songCount"), std::string("0"));
+}
+
+TEST(ClientHttp, search3_errors_and_empty_query) {
+  FakeHttpServer server(routes({{"search3", HttpResponse{200, "application/json",
+                                     subsonic_error(10, "missing param")}}}));
+  auto client = client_for(server);
+  bool done = false;
+  std::optional<ClientError> error;
+  client->search3("x", 1, 1, 1,
+                  [&](radio::subsonic::SearchResult, std::optional<ClientError> err) {
+                    error = err;
+                    done = true;
+                  });
+  CHECK_TRUE(pump_until([&] { return done; }));
+  CHECK_TRUE(error.has_value());
+  CHECK_EQ(error->message, std::string("missing param"));
+
+  bool rejected = false;
+  client->search3("", 1, 1, 1,
+                  [&](radio::subsonic::SearchResult r, std::optional<ClientError> err) {
+                    rejected = err.has_value() && r.songs.empty();
+                  });
+  CHECK_TRUE(rejected);  // no request, answered at once
+  CHECK_EQ(server.requests().size(), 1u);
+}
+
+TEST(ClientHttp, search3_bad_json_is_an_error_not_a_crash) {
+  FakeHttpServer server(routes({{"search3",
+                                 HttpResponse{200, "application/json", "{nope"}}}));
+  auto client = client_for(server);
+  bool done = false;
+  std::optional<ClientError> error;
+  client->search3("x", 1, 1, 1,
+                  [&](radio::subsonic::SearchResult, std::optional<ClientError> err) {
+                    error = err;
+                    done = true;
+                  });
+  CHECK_TRUE(pump_until([&] { return done; }));
+  CHECK_TRUE(error.has_value());
+}
+
+TEST(ClientHttp, destroyed_client_drops_a_parse_in_flight) {
+  // A large reply, so the worker is likely still parsing at teardown.
+  std::string songs;
+  for (int i = 0; i < 20000; ++i) {
+    songs += std::string(i ? "," : "") + R"({"id":"s)" + std::to_string(i) +
+             R"(","title":"Song"})";
+  }
+  FakeHttpServer server(
+      routes({{"search3", ok_json(R"("searchResult3":{"song":[)" + songs + "]}")}}));
+  auto client = client_for(server);
+  bool called = false;
+  client->search3("x", 1, 1, 500,
+                  [&](radio::subsonic::SearchResult, std::optional<ClientError>) {
+                    called = true;
+                  });
+  CHECK_TRUE(pump_until([&] { return !server.requests().empty(); }));
+  client.reset();
+  radio::test::pump_until([] { return false; }, 1500);
+  CHECK_FALSE(called);
+}
